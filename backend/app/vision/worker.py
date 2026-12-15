@@ -67,6 +67,7 @@ class CameraWorker:
         self._frame_interval: float = 1.0 / self._target_fps
         self._measured_fps: float = 0.0
         self._track_hits: dict = {}
+        self._track_meta: dict = {}
         
         self.detector = PersonDetector(conf_threshold=0.35)
         self.counter = MultiLineCounter(
@@ -249,6 +250,34 @@ class CameraWorker:
         finally:
             db.close()
 
+    def _update_track_meta(self, tid: int, cx: float, cy: float, p_conf: Optional[float]) -> dict:
+        """
+        Tracks persistence and displacement from birth to filter out stationary
+        floor-reflection ghosts (e.g. ceiling light reflections on glossy tiles).
+        Once a track moves >= 0.015 normalized distance from birth, it is never flagged as a ghost.
+        """
+        meta = self._track_meta.get(tid)
+        if meta is None:
+            meta = {
+                "hits": 1,
+                "birth_pos": (cx, cy),
+                "max_disp": 0.0,
+                "is_static_ghost": False,
+            }
+            self._track_meta[tid] = meta
+        else:
+            meta["hits"] += 1
+            bx0, by0 = meta["birth_pos"]
+            disp = float(np.hypot(cx - bx0, cy - by0))
+            if disp > meta["max_disp"]:
+                meta["max_disp"] = disp
+            if meta["max_disp"] >= 0.015:
+                meta["is_static_ghost"] = False
+            elif meta["hits"] >= 6 and (p_conf is None or p_conf < 0.75):
+                meta["is_static_ghost"] = True
+        self._track_hits[tid] = meta["hits"]
+        return meta
+
     def _run(self):
         print(f"Worker started for camera {self.camera_id} with source: {self.source}")
         self._sync_system_settings()
@@ -302,6 +331,7 @@ class CameraWorker:
 
                     # Detect and track people
                     tracked_people = self.detector.track(frame)
+                    valid_people = []
 
                     for person in tracked_people:
                         tid = person["track_id"]
@@ -320,12 +350,17 @@ class CameraWorker:
                                 del crop
                                 continue
 
-                        self._track_hits[tid] = self._track_hits.get(tid, 0) + 1
+                        meta = self._update_track_meta(tid, cx, cy, p_conf)
 
-                        # Require >= 2 consecutive frames before running face inference (suppresses 1-frame reflection flicker)
+                        # Suppress short-lived flicker (< 3 frames) and stationary floor-reflection ghosts
+                        if meta["hits"] < 3 or meta["is_static_ghost"]:
+                            del crop
+                            continue
+
+                        valid_people.append(person)
+
                         px1, py1, px2, py2 = person["bbox"]
-                        if self._track_hits[tid] >= 2:
-                            self.face_analyzer.analyze_crop(tid, crop, box_offset=(px1, py1), person_conf=p_conf)
+                        self.face_analyzer.analyze_crop(tid, crop, box_offset=(px1, py1), person_conf=p_conf)
 
                         # Check line crossing using ByteTrack trajectory & segment intersection
                         crossing_res = self.counter.check_crossing(tid, cx, cy, bx, by)
@@ -351,8 +386,9 @@ class CameraWorker:
                     if time.time() - last_cleanup > 30.0:
                         self.counter.cleanup()
                         active_ids = {p["track_id"] for p in tracked_people}
-                        stale_ids = [k for k in self._track_hits if k not in active_ids]
+                        stale_ids = [k for k in self._track_meta if k not in active_ids]
                         for k in stale_ids:
+                            self._track_meta.pop(k, None)
                             self._track_hits.pop(k, None)
                             self.face_analyzer.cleanup_track(k)
                         last_cleanup = time.time()
@@ -420,15 +456,17 @@ class CameraWorker:
                                 )
 
                         # 3. Draw Tracked People with ByteTrack trails & 3-in-1 capability tags
-                        for person in tracked_people:
+                        for person in valid_people:
                             px1, py1, px2, py2 = person["bbox"]
                             tid = person["track_id"]
+                            p_conf = person.get("conf")
                             age, age_group, gender, conf = self.face_analyzer.get_current_estimate(tid)
                             
                             age_text = f"{age}y" if age is not None else "?y"
                             gender_text = gender.upper()[:1] if gender in ("male", "female") else "?"
                             model_badge = "MiVOLO" if self.face_analyzer.active_model == "mivolo_v2" else "IFACE"
-                            tag_text = f"ID #{tid} | {age_text} | {gender_text} [{model_badge}]"
+                            conf_badge = f" ({p_conf:.2f})" if p_conf is not None else ""
+                            tag_text = f"ID #{tid}{conf_badge} | {age_text} | {gender_text} [{model_badge}]"
 
                             # Draw ByteTrack motion trajectory trail
                             traj = self.counter.get_trajectory(tid)
@@ -476,7 +514,7 @@ class CameraWorker:
                         dev_label = self.detector.device.upper()
                         hud_text = (
                             f"CAM {self.camera_id} | DEV: {dev_label} | FPS: {self._measured_fps:.1f} | "
-                            f"IN: {self._live_total_in} | OUT: {self._live_total_out} | TRACKS: {len(tracked_people)}"
+                            f"IN: {self._live_total_in} | OUT: {self._live_total_out} | TRACKS: {len(valid_people)}"
                         )
                         cv2.putText(
                             annotated, hud_text, (10, 21),

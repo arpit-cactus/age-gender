@@ -239,3 +239,20 @@ def test_line_counter_hysteresis_and_no_split_double_count():
             events.append(ev)
 
     assert events == ["in"]
+
+
+def test_worker_static_ghost_filter():
+    from backend.app.vision.worker import CameraWorker
+
+    worker = CameraWorker(camera_id=99, source="0")
+
+    # 1. Stationary reflection at (0.31, 0.35) with conf=0.50 -> becomes static ghost at 6 hits
+    for _ in range(6):
+        meta = worker._update_track_meta(tid=17, cx=0.31, cy=0.35, p_conf=0.50)
+    assert meta["is_static_ghost"] is True
+
+    # 2. Moving person who walks in (>= 0.015 displacement) and then pauses -> never flagged as ghost
+    for i in range(8):
+        cx = 0.20 + (0.01 * i if i < 4 else 0.04)
+        meta_real = worker._update_track_meta(tid=18, cx=cx, cy=0.50, p_conf=0.50)
+    assert meta_real["is_static_ghost"] is False
