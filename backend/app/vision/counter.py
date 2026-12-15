@@ -116,6 +116,20 @@ class LineCounter:
             return [(pt[0], pt[1]) for pt in self._trajectories[track_id]]
         return []
 
+    def _point_line_signed_dist(
+        self,
+        pt: Tuple[float, float],
+        q1: Tuple[float, float],
+        q2: Tuple[float, float]
+    ) -> float:
+        """Signed perpendicular distance from pt to directed line q1 -> q2."""
+        dx = q2[0] - q1[0]
+        dy = q2[1] - q1[1]
+        length = math.hypot(dx, dy)
+        if length == 0:
+            return 0.0
+        return ccw(q1, q2, pt) / length
+
     def check_crossing(
         self,
         track_id: int,
@@ -126,94 +140,130 @@ class LineCounter:
     ) -> Optional[Literal["in", "out"]]:
         """
         Evaluates whether track_id crossed the counting line segment.
+        Uses a single stable ground-weighted anchor point, perpendicular hysteresis,
+        finite segment intersection, and bounce/cooldown debouncing.
         Returns 'in', 'out', or None.
         """
         now = time.time()
         self._last_seen_time[track_id] = now
 
-        bx = cx if bottom_x is None else bottom_x
-        by = cy if bottom_y is None else bottom_y
+        # Single stable anchor: 70% feet + 30% body center when bottom_y is provided.
+        # Avoids split-brain double triggers between separate feet and center points.
+        if bottom_x is not None and bottom_y is not None:
+            ax = 0.7 * bottom_x + 0.3 * cx
+            ay = 0.7 * bottom_y + 0.3 * cy
+        else:
+            ax, ay = cx, cy
 
         q1 = (self.x1, self.y1)
         q2 = (self.x2, self.y2)
+        signed_dist = self._point_line_signed_dist((ax, ay), q1, q2)
+        hysteresis = 0.008  # ~8px dead-zone on 1080p to prevent boundary jitter
 
         # Initialize track history
         if track_id not in self._trajectories:
             self._trajectories[track_id] = deque(maxlen=30)
-            self._trajectories[track_id].append((cx, cy, bx, by, now))
-            side = ccw(q1, q2, (cx, cy))
+            self._trajectories[track_id].append((ax, ay, ax, ay, now))
+            init_side = 1 if signed_dist > hysteresis else (-1 if signed_dist < -hysteresis else 0)
             self._track_states[track_id] = {
                 "last_counted_time": 0.0,
                 "last_direction": None,
-                "last_side": side
+                "confirmed_side": init_side,
             }
             return None
 
         traj = self._trajectories[track_id]
-        prev_cx, prev_cy, prev_bx, prev_by, _ = traj[-1]
-        traj.append((cx, cy, bx, by, now))
+        prev_ax, prev_ay, _, _, _ = traj[-1]
+        traj.append((ax, ay, ax, ay, now))
 
         state = self._track_states.setdefault(track_id, {
             "last_counted_time": 0.0,
             "last_direction": None,
-            "last_side": 0.0
+            "confirmed_side": 0,
         })
 
-        # 1. Check segment-segment intersection between consecutive frames
-        # Test both body center trajectory and feet/ground trajectory
-        center_crossed = segments_intersect((prev_cx, prev_cy), (cx, cy), q1, q2)
-        feet_crossed = segments_intersect((prev_bx, prev_by), (bx, by), q1, q2)
+        curr_side = 1 if signed_dist > hysteresis else (-1 if signed_dist < -hysteresis else 0)
+        confirmed_side = state.get("confirmed_side", 0)
 
-        crossed_p_prev = (prev_cx, prev_cy)
-        crossed_p_curr = (cx, cy)
-
-        # 2. Multi-frame check: if not detected in single frame (e.g. frame skip or fast walking),
-        # check against position from 2 or 3 frames ago
-        if not (center_crossed or feet_crossed) and len(traj) >= 3:
-            older_cx, older_cy, older_bx, older_by, older_t = traj[-3]
-            if (now - older_t) < 0.6:  # within 600 ms window
-                if segments_intersect((older_cx, older_cy), (cx, cy), q1, q2):
-                    center_crossed = True
-                    crossed_p_prev = (older_cx, older_cy)
-                elif segments_intersect((older_bx, older_by), (bx, by), q1, q2):
-                    feet_crossed = True
-                    crossed_p_prev = (older_bx, older_by)
-                    crossed_p_curr = (bx, by)
-
-        if not (center_crossed or feet_crossed):
-            state["last_side"] = ccw(q1, q2, (cx, cy))
+        # Update confirmed side if track hasn't established one yet
+        if confirmed_side == 0:
+            if curr_side != 0:
+                state["confirmed_side"] = curr_side
             return None
 
-        # 3. Determine crossing direction (in vs out)
+        # 1. Check finite segment intersection (consecutive frame, then multi-frame window)
+        crossed = segments_intersect((prev_ax, prev_ay), (ax, ay), q1, q2)
+        crossed_p_prev = (prev_ax, prev_ay)
+        crossed_p_curr = (ax, ay)
+
+        if not crossed and len(traj) >= 3:
+            for back_idx in (-3, -4, -5):
+                if len(traj) >= abs(back_idx):
+                    older_ax, older_ay, _, _, older_t = traj[back_idx]
+                    if (now - older_t) < 0.8 and segments_intersect((older_ax, older_ay), (ax, ay), q1, q2):
+                        crossed = True
+                        crossed_p_prev = (older_ax, older_ay)
+                        break
+
+        # Also catch fast crossings where confirmed_side flipped cleanly across the segment
+        if not crossed and confirmed_side != 0 and curr_side != 0 and curr_side != confirmed_side:
+            # Find last point on the previous confirmed side within recent window
+            for pt in reversed(list(traj)[:-1]):
+                if (now - pt[4]) > 1.0:
+                    break
+                if segments_intersect((pt[0], pt[1]), (ax, ay), q1, q2):
+                    crossed = True
+                    crossed_p_prev = (pt[0], pt[1])
+                    break
+
+        if not crossed:
+            if curr_side != 0:
+                state["confirmed_side"] = curr_side
+            return None
+
+        # Require meaningful displacement to ignore stationary bbox wobble
+        if math.hypot(crossed_p_curr[0] - crossed_p_prev[0], crossed_p_curr[1] - crossed_p_prev[1]) < 0.004:
+            return None
+
+        # If still inside dead-zone right on top of the line, wait for next frame to confirm side
+        if curr_side == 0 and confirmed_side != 0:
+            # Allow immediate count only if displacement is large (e.g., fast crossing or unit test)
+            if math.hypot(crossed_p_curr[0] - crossed_p_prev[0], crossed_p_curr[1] - crossed_p_prev[1]) < 0.03:
+                return None
+
+        # 2. Determine crossing direction (in vs out)
         direction = get_crossing_direction(crossed_p_prev, crossed_p_curr, q1, q2, self.in_direction)
         if direction is None:
-            # Fallback using oldest known position on opposite side
             for pt in reversed(list(traj)[:-1]):
-                direction = get_crossing_direction((pt[0], pt[1]), (cx, cy), q1, q2, self.in_direction)
+                direction = get_crossing_direction((pt[0], pt[1]), (ax, ay), q1, q2, self.in_direction)
                 if direction is not None:
                     break
 
         if direction is None:
             return None
 
-        # 4. Anti-Double-Count Verification
+        # 3. Anti-Double-Count & Bounce Suppression
         last_counted_time = state.get("last_counted_time", 0.0)
         last_direction = state.get("last_direction")
 
-        # Suppress repeat crossing in same direction within cooldown window
         if last_direction == direction and (now - last_counted_time) < self.cooldown_sec:
-            state["last_side"] = ccw(q1, q2, (cx, cy))
+            if curr_side != 0:
+                state["confirmed_side"] = curr_side
             return None
 
-        # Suppress rapid oscillations / loitering jitter (< 1.5s debounce)
-        if (now - last_counted_time) < 1.5:
-            state["last_side"] = ccw(q1, q2, (cx, cy))
+        bounce_window = min(float(self.cooldown_sec), 2.5) if self.cooldown_sec < 2 else min(float(self.cooldown_sec), 3.0)
+        if last_counted_time > 0.0 and (now - last_counted_time) < bounce_window:
+            if curr_side != 0:
+                state["confirmed_side"] = curr_side
             return None
 
-        # 5. Successfully crossed!
+        # 4. Successfully crossed!
         state["last_counted_time"] = now
         state["last_direction"] = direction
-        state["last_side"] = ccw(q1, q2, (cx, cy))
+        if curr_side != 0:
+            state["confirmed_side"] = curr_side
+        elif confirmed_side != 0:
+            state["confirmed_side"] = -confirmed_side
 
         return direction
 
@@ -292,6 +342,11 @@ class MultiLineCounter:
             if traj:
                 return traj
         return []
+
+    def update_cooldown(self, cooldown_sec: int):
+        self.cooldown_sec = cooldown_sec
+        for counter in self.counters.values():
+            counter.cooldown_sec = cooldown_sec
 
     def cleanup(self, max_stale_sec: float = 60.0):
         for counter in self.counters.values():

@@ -82,13 +82,26 @@ class PersonDetector:
         confs = boxes.conf.cpu().numpy() if boxes.conf is not None else [1.0] * len(track_ids)
 
         for track_id, xyxy, conf in zip(track_ids, xyxy_coords, confs):
+            conf_val = float(conf)
+            if conf_val < self.conf_threshold:
+                continue
+
             x1, y1, x2, y2 = xyxy
             x1 = max(0, int(x1))
             y1 = max(0, int(y1))
             x2 = min(w, int(x2))
             y2 = min(h, int(y2))
 
-            if x2 <= x1 or y2 <= y1:
+            bw = x2 - x1
+            bh = y2 - y1
+            if bw < 20 or bh < 36:
+                continue
+
+            # Reject implausible aspect ratios or full-frame false boxes
+            aspect = bh / float(bw)
+            if aspect < 0.35 or aspect > 5.5:
+                continue
+            if (bw * bh) > 0.90 * (w * h):
                 continue
 
             # Normalized center point (torso / body center)

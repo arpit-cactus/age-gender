@@ -79,6 +79,31 @@ export default function SettingsPage() {
     setSettings(DEFAULT_SETTINGS);
   };
 
+  const applyPreset = (preset: "recall" | "balanced" | "strict") => {
+    if (preset === "recall") {
+      setSettings((prev) => ({
+        ...prev,
+        person_conf_threshold: 0.30,
+        face_conf_threshold: 0.40,
+        max_face_samples: 4,
+      }));
+    } else if (preset === "balanced") {
+      setSettings((prev) => ({
+        ...prev,
+        person_conf_threshold: 0.40,
+        face_conf_threshold: 0.55,
+        max_face_samples: 5,
+      }));
+    } else {
+      setSettings((prev) => ({
+        ...prev,
+        person_conf_threshold: 0.55,
+        face_conf_threshold: 0.70,
+        max_face_samples: 5,
+      }));
+    }
+  };
+
   return (
     <div className="flex bg-slate-50 min-h-screen">
       <Sidebar currentUser={currentUser} onLogout={() => api.logout().then(() => router.push("/login"))} />
@@ -181,9 +206,35 @@ export default function SettingsPage() {
 
             {/* Group 2: Camera Stream & Vision Processing */}
             <div className="bg-white rounded-xl border border-slate-200/80 shadow-xs overflow-hidden">
-              <div className="px-6 py-4 border-b border-slate-100 flex items-center gap-2.5 bg-slate-50/50">
-                <Cpu className="h-4 w-4 text-indigo-600" />
-                <h3 className="text-sm font-bold text-slate-900">Camera Vision Engine Processing</h3>
+              <div className="px-6 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3 bg-slate-50/50">
+                <div className="flex items-center gap-2.5">
+                  <Cpu className="h-4 w-4 text-indigo-600" />
+                  <h3 className="text-sm font-bold text-slate-900">Camera Vision Engine Processing</h3>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-slate-500 mr-1">Presets:</span>
+                  <button
+                    type="button"
+                    onClick={() => applyPreset("recall")}
+                    className="px-2.5 py-1 rounded-md text-[11px] font-semibold border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 transition-colors"
+                  >
+                    High Recall
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyPreset("balanced")}
+                    className="px-2.5 py-1 rounded-md text-[11px] font-semibold border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 transition-colors"
+                  >
+                    Balanced
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyPreset("strict")}
+                    className="px-2.5 py-1 rounded-md text-[11px] font-semibold border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 transition-colors"
+                  >
+                    Strict (Anti-Glare)
+                  </button>
+                </div>
               </div>
               <div className="p-6 grid grid-cols-1 md:grid-cols-2 gap-6 items-start">
                 <div>
@@ -210,24 +261,25 @@ export default function SettingsPage() {
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Person Detector Confidence Threshold (0.10 - 0.90)
+                    Person Detector Confidence Threshold (0.10 - 0.95)
                   </label>
                   <input
                     type="number"
                     step="0.05"
                     min={0.1}
-                    max={0.9}
+                    max={0.95}
                     value={settings.person_conf_threshold}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const v = parseFloat(e.target.value);
                       setSettings({
                         ...settings,
-                        person_conf_threshold: parseFloat(e.target.value) || 0.35,
-                      })
-                    }
+                        person_conf_threshold: Number.isNaN(v) ? 0.35 : Math.max(0.1, Math.min(0.95, v)),
+                      });
+                    }}
                     className="w-full h-9 px-3 text-xs font-medium bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
                   />
                   <p className="text-[11px] text-slate-400 mt-1.5 leading-normal">
-                    Minimum YOLO confidence required to register a person detection bounding box.
+                    Minimum YOLO confidence required to register a person detection box. Raise to 0.50–0.65 for reflective floors.
                   </p>
                 </div>
               </div>
@@ -276,20 +328,21 @@ export default function SettingsPage() {
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Face Confidence Threshold (0.10 - 0.90)
+                    Face Confidence Threshold (0.10 - 0.95)
                   </label>
                   <input
                     type="number"
                     step="0.05"
                     min={0.1}
-                    max={0.9}
+                    max={0.95}
                     value={settings.face_conf_threshold}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const v = parseFloat(e.target.value);
                       setSettings({
                         ...settings,
-                        face_conf_threshold: parseFloat(e.target.value) || 0.45,
-                      })
-                    }
+                        face_conf_threshold: Number.isNaN(v) ? 0.45 : Math.max(0.1, Math.min(0.95, v)),
+                      });
+                    }}
                     className="w-full h-9 px-3 text-xs font-medium bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
                   />
                   <p className="text-[11px] text-slate-400 mt-1.5 leading-normal">

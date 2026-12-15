@@ -43,25 +43,67 @@ def is_sharp_crop(crop: np.ndarray, min_variance: float = 30.0) -> bool:
     except Exception:
         return True
 
-def is_frontal_face(kps: Optional[np.ndarray], max_asymmetry: float = 0.45) -> bool:
+def is_valid_face_crop(crop: np.ndarray, min_variance: float = 30.0) -> bool:
     """
-    Validates face frontality using 5 keypoints (left eye, right eye, nose):
-    Rejects profile faces turned sideways (> 35 degrees yaw) which cause demographic noise.
+    Validates a face crop to reject specular glare/reflections, flat patches, and motion blur.
+    """
+    if crop is None or crop.size == 0 or crop.shape[0] < 12 or crop.shape[1] < 12:
+        return False
+    try:
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if len(crop.shape) == 3 else crop
+        # Reject flat / low-contrast regions (walls, shadows, uniform tiles)
+        if float(np.std(gray)) < 12.0:
+            return False
+        # Reject blown-out specular light reflections on glossy floors/glass
+        if float(np.mean(gray > 245)) > 0.45:
+            return False
+        variance = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        return variance >= min_variance
+    except Exception:
+        return True
+
+def is_frontal_face(
+    kps: Optional[np.ndarray],
+    max_asymmetry: float = 0.45,
+    bbox: Optional[np.ndarray] = None
+) -> bool:
+    """
+    Validates face frontality and anatomical keypoint geometry using 5 keypoints:
+    [left_eye, right_eye, nose, left_mouth, right_mouth].
+    Rejects profile faces (> 35 degrees yaw) and non-face reflection artifacts.
     """
     if kps is None or len(kps) < 3:
         return True
     try:
-        left_eye_x = float(kps[0][0])
-        right_eye_x = float(kps[1][0])
-        nose_x = float(kps[2][0])
+        left_eye_x, left_eye_y = float(kps[0][0]), float(kps[0][1])
+        right_eye_x, right_eye_y = float(kps[1][0]), float(kps[1][1])
+        nose_x, nose_y = float(kps[2][0]), float(kps[2][1])
 
-        eye_dist = abs(right_eye_x - left_eye_x)
-        if eye_dist < 8.0:
-            return False  # Face too small or squished profile
+        # Eyes must have sufficient horizontal separation and correct left-to-right order
+        eye_dx = right_eye_x - left_eye_x
+        if eye_dx < 8.0:
+            return False
+
+        # Vertical anatomical check when mouth keypoints are present
+        if len(kps) >= 5:
+            avg_eye_y = (left_eye_y + right_eye_y) / 2.0
+            avg_mouth_y = (float(kps[3][1]) + float(kps[4][1])) / 2.0
+            if not (avg_eye_y < nose_y < avg_mouth_y):
+                return False
+
+        # Keypoints must lie within (or very near) the detected face bounding box
+        if bbox is not None and len(bbox) == 4:
+            bx1, by1, bx2, by2 = [float(v) for v in bbox]
+            pad_x = max(4.0, (bx2 - bx1) * 0.15)
+            pad_y = max(4.0, (by2 - by1) * 0.15)
+            for pt in kps:
+                px, py = float(pt[0]), float(pt[1])
+                if not (bx1 - pad_x <= px <= bx2 + pad_x and by1 - pad_y <= py <= by2 + pad_y):
+                    return False
 
         dist_left = abs(nose_x - left_eye_x)
         dist_right = abs(right_eye_x - nose_x)
-        asymmetry = abs(dist_left - dist_right) / eye_dist
+        asymmetry = abs(dist_left - dist_right) / eye_dx
         return asymmetry <= max_asymmetry
     except Exception:
         return True
@@ -189,8 +231,9 @@ class FaceAnalyzer:
                     allowed_modules=["detection", "genderage"],
                     providers=providers
                 )
-                app.prepare(ctx_id=0, det_size=det_size)
+                app.prepare(ctx_id=0, det_size=det_size, det_thresh=self.confidence_threshold)
                 self.app = app
+                self._apply_det_thresh()
                 if target != "mivolo_v2":
                     self.active_model = insight_model_name
                 print(f"[FaceAnalyzer] InsightFace detector '{insight_model_name}' ready on {self.execution_device.upper()}.")
@@ -202,8 +245,9 @@ class FaceAnalyzer:
                         allowed_modules=["detection", "genderage"],
                         providers=providers
                     )
-                    app.prepare(ctx_id=0, det_size=(320, 320))
+                    app.prepare(ctx_id=0, det_size=(320, 320), det_thresh=self.confidence_threshold)
                     self.app = app
+                    self._apply_det_thresh()
                     if target != "mivolo_v2":
                         self.active_model = "buffalo_s"
                     print(f"[FaceAnalyzer] Fallback detector 'buffalo_s' loaded on {self.execution_device.upper()}.")
@@ -212,6 +256,19 @@ class FaceAnalyzer:
         except Exception as e:
             print(f"[FaceAnalyzer] InsightFace detector warning: {e}. Demographic heuristics active.")
             self.app = None
+
+    def _apply_det_thresh(self):
+        """Synchronizes InsightFace's internal detector threshold with confidence_threshold."""
+        if self.app is None:
+            return
+        try:
+            det_model = getattr(self.app, "det_model", None)
+            if det_model is not None and hasattr(det_model, "det_thresh"):
+                det_model.det_thresh = float(self.confidence_threshold)
+            elif hasattr(self.app, "det_thresh"):
+                self.app.det_thresh = float(self.confidence_threshold)
+        except Exception:
+            pass
 
     def update_config(
         self,
@@ -222,6 +279,7 @@ class FaceAnalyzer:
     ):
         if confidence_threshold is not None:
             self.confidence_threshold = confidence_threshold
+            self._apply_det_thresh()
         if max_samples is not None:
             self.max_samples = max_samples
         if min_face_size is not None:
@@ -238,7 +296,8 @@ class FaceAnalyzer:
         track_id: int,
         person_crop: np.ndarray,
         box_offset: Optional[Tuple[int, int]] = None,
-        force: bool = False
+        force: bool = False,
+        person_conf: Optional[float] = None
     ) -> Optional[Tuple[int, str, float]]:
         """
         Runs face detection and age/gender inference on a person crop.
@@ -279,14 +338,12 @@ class FaceAnalyzer:
         face_crop: Optional[np.ndarray] = None
         best_face = None
 
-        # 2. Detect face in person crop for facial landmarks and face crop extraction
+        # 2. Detect face strictly in the upper head region (never search lower body / floor)
         if self.app is not None:
             try:
-                head_region = person_crop[:int(h * 0.65), :]
+                head_h = max(24, int(h * 0.55))
+                head_region = person_crop[:head_h, :]
                 faces = self.app.get(head_region)
-
-                if not faces and h > head_region.shape[0]:
-                    faces = self.app.get(person_crop)
 
                 if faces:
                     valid_faces = []
@@ -297,19 +354,33 @@ class FaceAnalyzer:
 
                         bbox = getattr(f, "bbox", None)
                         if bbox is not None and len(bbox) == 4:
-                            fw = bbox[2] - bbox[0]
-                            fh = bbox[3] - bbox[1]
+                            fw = float(bbox[2] - bbox[0])
+                            fh = float(bbox[3] - bbox[1])
                             if fw < self.min_face_size or fh < self.min_face_size:
+                                continue
+                            # Reject implausible face aspect ratios (e.g. thin vertical reflections or horizontal bars)
+                            aspect = fw / max(1.0, fh)
+                            if aspect < 0.55 or aspect > 1.65:
+                                continue
+                            # Reject oversized detections relative to person crop
+                            if h > 80 and (fw > w * 0.92 or fh > h * 0.65):
+                                continue
+
+                            fx1 = max(0, int(bbox[0]))
+                            fy1 = max(0, int(bbox[1]))
+                            fx2 = min(w, int(bbox[2]))
+                            fy2 = min(head_h, int(bbox[3]))
+                            if fx2 <= fx1 or fy2 <= fy1:
+                                continue
+                            candidate_crop = person_crop[fy1:fy2, fx1:fx2]
+                            if not is_valid_face_crop(candidate_crop, min_variance=self.min_sharpness):
                                 continue
 
                         kps = getattr(f, "kps", None)
-                        if not force and not is_frontal_face(kps, max_asymmetry=0.45):
+                        if not is_frontal_face(kps, max_asymmetry=0.45, bbox=bbox):
                             continue
 
                         valid_faces.append(f)
-
-                    if not valid_faces and force and faces:
-                        valid_faces = faces
 
                     if valid_faces:
                         best_face = max(valid_faces, key=lambda f: getattr(f, "det_score", 0.0))
@@ -319,7 +390,7 @@ class FaceAnalyzer:
                         fx1 = max(0, int(fb[0]))
                         fy1 = max(0, int(fb[1]))
                         fx2 = min(w, int(fb[2]))
-                        fy2 = min(h, int(fb[3]))
+                        fy2 = min(head_h, int(fb[3]))
 
                         if fx2 > fx1 and fy2 > fy1:
                             face_crop = person_crop[fy1:fy2, fx1:fx2]
@@ -350,17 +421,20 @@ class FaceAnalyzer:
         # 3. Demographic Inference
         # Pipeline A: MiVOLO v2 (Dual Body + Face Fusion)
         if self.active_model == "mivolo_v2" and self.mivolo_engine is not None and self.mivolo_engine.is_ready:
-            try:
-                res = self.mivolo_engine.predict(person_crop=person_crop, face_crop=face_crop)
-                if res is not None:
-                    age_est, gender_est, confidence = res
-                    # Update HUD with latest MiVOLO v2 estimates
-                    if track_id in self._latest_face_info:
-                        self._latest_face_info[track_id]["age"] = age_est
-                        self._latest_face_info[track_id]["gender"] = gender_est
-                        self._latest_face_info[track_id]["confidence"] = confidence
-            except Exception as e:
-                print(f"[FaceAnalyzer] MiVOLO prediction error for track {track_id}: {e}")
+            # When no face is detected, require decent person detection confidence before body-only inference
+            allow_body_only = (face_crop is not None) or (person_conf is None) or (person_conf >= 0.45)
+            if allow_body_only:
+                try:
+                    res = self.mivolo_engine.predict(person_crop=person_crop, face_crop=face_crop)
+                    if res is not None:
+                        age_est, gender_est, confidence = res
+                        # Update HUD with latest MiVOLO v2 estimates
+                        if track_id in self._latest_face_info:
+                            self._latest_face_info[track_id]["age"] = age_est
+                            self._latest_face_info[track_id]["gender"] = gender_est
+                            self._latest_face_info[track_id]["confidence"] = confidence
+                except Exception as e:
+                    print(f"[FaceAnalyzer] MiVOLO prediction error for track {track_id}: {e}")
 
         # Pipeline B: InsightFace Fallback (buffalo_l / buffalo_s)
         if age_est is None and best_face is not None:

@@ -3,7 +3,12 @@ import time
 import numpy as np
 import torch
 from backend.app.vision.counter import LineCounter
-from backend.app.vision.face_analyzer import categorize_age, FaceAnalyzer
+from backend.app.vision.face_analyzer import (
+    categorize_age,
+    FaceAnalyzer,
+    is_frontal_face,
+    is_valid_face_crop,
+)
 from backend.app.vision.mivolo_engine import MiVOLOEngine
 from backend.app.vision.detector import PersonDetector
 
@@ -90,6 +95,7 @@ def test_person_detector_device_selection():
     assert detector.device == expected_device
 
 def test_mivolo_engine_device_and_prediction():
+    pytest.importorskip("transformers")
     engine = MiVOLOEngine.get_instance()
     success = engine.initialize()
     assert success is True
@@ -108,6 +114,7 @@ def test_mivolo_engine_device_and_prediction():
     assert 0.0 <= conf <= 1.0
 
 def test_mivolo_engine_body_only_fallback():
+    pytest.importorskip("transformers")
     engine = MiVOLOEngine.get_instance()
     person_crop = np.zeros((150, 75, 3), dtype=np.uint8)
     # Face crop is None (e.g. person turned around / face occluded)
@@ -116,3 +123,119 @@ def test_mivolo_engine_body_only_fallback():
     age, gender, conf = res
     assert 1 <= age <= 100
     assert gender in ("male", "female")
+
+
+def test_is_frontal_face_geometry():
+    bbox = np.array([10.0, 10.0, 70.0, 80.0])
+    # Valid frontal 5-point landmarks
+    valid_kps = np.array([
+        [25.0, 30.0],  # left eye
+        [55.0, 30.0],  # right eye
+        [40.0, 45.0],  # nose
+        [30.0, 62.0],  # left mouth
+        [50.0, 62.0],  # right mouth
+    ])
+    assert is_frontal_face(valid_kps, bbox=bbox) is True
+
+    # Upside-down / reflection artifact (mouth above eyes)
+    inverted_kps = np.array([
+        [25.0, 62.0],
+        [55.0, 62.0],
+        [40.0, 45.0],
+        [30.0, 30.0],
+        [50.0, 30.0],
+    ])
+    assert is_frontal_face(inverted_kps, bbox=bbox) is False
+
+    # Profile face (nose pushed far past right eye)
+    profile_kps = np.array([
+        [20.0, 30.0],
+        [35.0, 30.0],
+        [55.0, 45.0],
+        [30.0, 62.0],
+        [45.0, 62.0],
+    ])
+    assert is_frontal_face(profile_kps, bbox=bbox) is False
+
+
+def test_is_valid_face_crop_glare_and_flat():
+    # Uniform flat tile/wall crop -> rejected
+    flat = np.full((50, 50, 3), 120, dtype=np.uint8)
+    assert is_valid_face_crop(flat) is False
+
+    # Specular ceiling light glare (>45% saturated white) -> rejected
+    glare = np.full((50, 50, 3), 252, dtype=np.uint8)
+    glare[:10, :10] = 20
+    assert is_valid_face_crop(glare) is False
+
+    # Textured sharp crop -> accepted
+    rng = np.random.default_rng(42)
+    textured = rng.integers(30, 200, size=(50, 50, 3), dtype=np.uint8)
+    assert is_valid_face_crop(textured, min_variance=10.0) is True
+
+
+def test_face_analyzer_respects_threshold_even_when_forced():
+    class FakeFace:
+        det_score = 0.55
+        bbox = np.array([10.0, 10.0, 60.0, 70.0])
+        kps = np.array([
+            [22.0, 28.0],
+            [48.0, 28.0],
+            [35.0, 42.0],
+            [26.0, 56.0],
+            [44.0, 56.0],
+        ])
+        age = 29
+        gender = 1
+
+    class FakeApp:
+        def __init__(self):
+            self.calls = 0
+
+        def get(self, img):
+            self.calls += 1
+            return [FakeFace()]
+
+    analyzer = FaceAnalyzer(model_name="buffalo_s", confidence_threshold=0.70, lazy_init=True)
+    analyzer._initialized = True
+    analyzer.active_model = "buffalo_s"
+    analyzer.app = FakeApp()
+
+    rng = np.random.default_rng(7)
+    person_crop = rng.integers(30, 200, size=(200, 100, 3), dtype=np.uint8)
+
+    res = analyzer.analyze_crop(track_id=1, person_crop=person_crop, force=True)
+    assert res is None
+    assert 1 not in analyzer._samples
+    assert 1 not in analyzer._latest_face_info
+    # Should only search upper head region once, never fallback to full body
+    assert analyzer.app.calls == 1
+
+
+def test_line_counter_hysteresis_and_no_split_double_count():
+    # Horizontal line left->right (0.0, 0.5) -> (1.0, 0.5)
+    # With in_direction="right", normal points up (negative y) -> moving y=0.7 -> y=0.3 is "in"
+    counter = LineCounter(line=(0.0, 0.5, 1.0, 0.5), in_direction="right", cooldown_sec=10)
+
+    # 1. Jitter right on the line (within 0.008 dead-zone) should NOT count
+    assert counter.check_crossing(track_id=5, cx=0.5, cy=0.503) is None
+    assert counter.check_crossing(track_id=5, cx=0.5, cy=0.497) is None
+    assert counter.check_crossing(track_id=5, cx=0.5, cy=0.502) is None
+
+    # 2. Smooth walk from bottom (y=0.7) to top (y=0.3) with separate feet & center
+    # Should count exactly ONCE as "in", never double-count feet then center
+    events = []
+    steps = [
+        (0.70, 0.80),
+        (0.60, 0.70),
+        (0.52, 0.62),
+        (0.45, 0.55),
+        (0.38, 0.48),
+        (0.30, 0.40),
+    ]
+    for cy, by in steps:
+        ev = counter.check_crossing(track_id=7, cx=0.5, cy=cy, bottom_x=0.5, bottom_y=by)
+        if ev is not None:
+            events.append(ev)
+
+    assert events == ["in"]

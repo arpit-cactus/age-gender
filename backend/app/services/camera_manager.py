@@ -122,6 +122,16 @@ class CameraManager:
                         roi = (cam.roi_x1, cam.roi_y1, cam.roi_x2, cam.roi_y2)
                     worker.update_config(lines=lines, line=line, roi=roi, in_direction=cam.in_direction)
 
+    def sync_all_settings(self):
+        """Immediately pushes updated system settings to all running camera workers."""
+        with self._lock:
+            workers = list(self._workers.values())
+        for worker in workers:
+            try:
+                worker._sync_system_settings()
+            except Exception:
+                pass
+
     def start_monitor(self, camera_id: int):
         with self._lock:
             worker = self._workers.get(camera_id)

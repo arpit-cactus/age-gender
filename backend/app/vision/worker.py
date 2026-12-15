@@ -63,6 +63,10 @@ class CameraWorker:
         self._live_total_in: int = 0
         self._live_total_out: int = 0
         self._last_settings_sync = 0.0
+        self._target_fps: int = max(4, min(30, int(settings.PROCESS_FPS)))
+        self._frame_interval: float = 1.0 / self._target_fps
+        self._measured_fps: float = 0.0
+        self._track_hits: dict = {}
         
         self.detector = PersonDetector(conf_threshold=0.35)
         self.counter = MultiLineCounter(
@@ -81,6 +85,8 @@ class CameraWorker:
             face_conf = float(vals.get("face_conf_threshold", 0.45))
             person_conf = float(vals.get("person_conf_threshold", 0.35))
             max_samples = int(vals.get("max_face_samples", 5))
+            cooldown_sec = int(vals.get("double_count_cooldown_sec", settings.DOUBLE_COUNT_COOLDOWN_SEC))
+            process_fps = int(vals.get("process_fps", settings.PROCESS_FPS))
 
             self.face_analyzer.update_config(
                 confidence_threshold=face_conf,
@@ -88,8 +94,11 @@ class CameraWorker:
                 model_name=model_name
             )
             self.detector.conf_threshold = person_conf
+            self.counter.update_cooldown(max(1, cooldown_sec))
+            self._target_fps = max(4, min(30, process_fps))
+            self._frame_interval = 1.0 / self._target_fps
         except Exception as e:
-            pass
+            print(f"[Camera {self.camera_id}] Settings sync warning: {e}")
         finally:
             db.close()
 
@@ -242,10 +251,8 @@ class CameraWorker:
 
     def _run(self):
         print(f"Worker started for camera {self.camera_id} with source: {self.source}")
-        # Rock-solid 6 FPS (optimal 5-7 FPS: steady AI inference and zero network stutter)
-        target_fps = min(7, max(4, int(settings.PROCESS_FPS)))
-        frame_interval = 1.0 / target_fps
         self._sync_system_settings()
+        self._last_settings_sync = time.time()
 
         while not self._stop_event.is_set():
             cap = self._open_capture()
@@ -301,6 +308,7 @@ class CameraWorker:
                         cx, cy = person["center"]
                         bx, by = person.get("bottom_center", (cx, cy))
                         crop = person["crop"]
+                        p_conf = person.get("conf")
 
                         # If ROI is configured, ignore persons outside ROI
                         if self.roi is not None:
@@ -312,9 +320,12 @@ class CameraWorker:
                                 del crop
                                 continue
 
-                        # Buffer face estimate sample with person box offset
+                        self._track_hits[tid] = self._track_hits.get(tid, 0) + 1
+
+                        # Require >= 2 consecutive frames before running face inference (suppresses 1-frame reflection flicker)
                         px1, py1, px2, py2 = person["bbox"]
-                        self.face_analyzer.analyze_crop(tid, crop, box_offset=(px1, py1))
+                        if self._track_hits[tid] >= 2:
+                            self.face_analyzer.analyze_crop(tid, crop, box_offset=(px1, py1), person_conf=p_conf)
 
                         # Check line crossing using ByteTrack trajectory & segment intersection
                         crossing_res = self.counter.check_crossing(tid, cx, cy, bx, by)
@@ -326,7 +337,7 @@ class CameraWorker:
 
                             if crossing == "in":
                                 if tid not in self.face_analyzer._samples or len(self.face_analyzer._samples[tid]) == 0:
-                                    self.face_analyzer.analyze_crop(tid, crop, box_offset=(px1, py1), force=True)
+                                    self.face_analyzer.analyze_crop(tid, crop, box_offset=(px1, py1), force=True, person_conf=p_conf)
                                 age, age_group, gender, conf = self.face_analyzer.get_final_estimate(tid)
                             else:
                                 age, age_group, gender, conf = None, "unknown", "unknown", None
@@ -339,6 +350,11 @@ class CameraWorker:
                     # Clean stale tracks
                     if time.time() - last_cleanup > 30.0:
                         self.counter.cleanup()
+                        active_ids = {p["track_id"] for p in tracked_people}
+                        stale_ids = [k for k in self._track_hits if k not in active_ids]
+                        for k in stale_ids:
+                            self._track_hits.pop(k, None)
+                            self.face_analyzer.cleanup_track(k)
                         last_cleanup = time.time()
 
                     # On-Demand Live Monitor Annotations & Encoding
@@ -390,6 +406,19 @@ class CameraWorker:
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA
                             )
 
+                            # Draw perpendicular IN direction arrow matching LineEditor
+                            ldx, ldy = lx2 - lx1, ly2 - ly1
+                            llen = float(np.hypot(ldx, ldy))
+                            if llen > 0:
+                                factor = 1.0 if ldir == "left" else -1.0
+                                anx = int(mx + (-ldy / llen) * 32 * factor)
+                                any_ = int(my + (ldx / llen) * 32 * factor)
+                                cv2.arrowedLine(annotated, (mx, my), (anx, any_), (0, 230, 140), 2, tipLength=0.35)
+                                cv2.putText(
+                                    annotated, "IN", (anx + 4, any_ + 4),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 230, 140), 1, cv2.LINE_AA
+                                )
+
                         # 3. Draw Tracked People with ByteTrack trails & 3-in-1 capability tags
                         for person in tracked_people:
                             px1, py1, px2, py2 = person["bbox"]
@@ -432,7 +461,8 @@ class CameraWorker:
 
                                 f_age = face_info.get("age")
                                 f_gen = face_info.get("gender", "unknown")
-                                f_tag = f"FACE: {f_age}y {f_gen[:1].upper()}" if f_age else "FACE"
+                                f_conf = face_info.get("confidence", 0.0)
+                                f_tag = f"FACE: {f_age}y {f_gen[:1].upper()} ({f_conf:.2f})" if f_age else f"FACE ({f_conf:.2f})"
                                 (ftw, fth), _ = cv2.getTextSize(f_tag, cv2.FONT_HERSHEY_SIMPLEX, 0.35, 1)
                                 cv2.rectangle(annotated, (fx1, max(14, fy1) - fth - 4), (fx1 + ftw + 4, max(14, fy1)), (255, 200, 0), -1)
                                 cv2.putText(
@@ -444,7 +474,10 @@ class CameraWorker:
                         hud_h = 32
                         cv2.rectangle(annotated, (0, 0), (w, hud_h), (18, 20, 28), -1)
                         dev_label = self.detector.device.upper()
-                        hud_text = f"CAM {self.camera_id} | DEV: {dev_label} | IN: {self._live_total_in} | OUT: {self._live_total_out} | TRACKS: {len(tracked_people)}"
+                        hud_text = (
+                            f"CAM {self.camera_id} | DEV: {dev_label} | FPS: {self._measured_fps:.1f} | "
+                            f"IN: {self._live_total_in} | OUT: {self._live_total_out} | TRACKS: {len(tracked_people)}"
+                        )
                         cv2.putText(
                             annotated, hud_text, (10, 21),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 180), 1, cv2.LINE_AA
@@ -467,8 +500,12 @@ class CameraWorker:
 
                     # Rate limiter
                     elapsed = time.time() - t_start
-                    sleep_time = max(0.001, frame_interval - elapsed)
+                    sleep_time = max(0.001, self._frame_interval - elapsed)
                     time.sleep(sleep_time)
+                    total_dt = time.time() - t_start
+                    if total_dt > 0:
+                        inst_fps = 1.0 / total_dt
+                        self._measured_fps = inst_fps if self._measured_fps == 0.0 else (0.8 * self._measured_fps + 0.2 * inst_fps)
 
             except Exception as e:
                 err_msg = f"Worker runtime exception: {e}"

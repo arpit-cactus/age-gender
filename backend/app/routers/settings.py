@@ -6,6 +6,7 @@ from ..database import get_db
 from ..models import User, SystemSetting
 from ..schemas import SystemSettingsModel, SystemSettingsUpdate
 from ..security import get_current_user, get_current_admin
+from ..services.camera_manager import camera_manager
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
@@ -58,5 +59,6 @@ def update_system_settings(
             else:
                 db.add(SystemSetting(setting_key=k, setting_value=str(v)))
     db.commit()
+    camera_manager.sync_all_settings()
 
     return get_system_settings(db=db, current_user=admin)
