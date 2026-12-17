@@ -68,6 +68,7 @@ class CameraWorker:
         self._measured_fps: float = 0.0
         self._track_hits: dict = {}
         self._track_meta: dict = {}
+        self._track_demographics: dict = {}
         
         self.detector = PersonDetector(conf_threshold=0.35)
         self.counter = MultiLineCounter(
@@ -361,6 +362,9 @@ class CameraWorker:
 
                         px1, py1, px2, py2 = person["bbox"]
                         self.face_analyzer.analyze_crop(tid, crop, box_offset=(px1, py1), person_conf=p_conf)
+                        cur_age, cur_age_group, cur_gender, cur_conf = self.face_analyzer.get_current_estimate(tid)
+                        if cur_age is not None or cur_gender in ("male", "female"):
+                            self._track_demographics[tid] = (cur_age, cur_age_group, cur_gender, cur_conf)
 
                         # Check line crossing using ByteTrack trajectory & segment intersection
                         crossing_res = self.counter.check_crossing(tid, cx, cy, bx, by)
@@ -374,6 +378,8 @@ class CameraWorker:
                                 if tid not in self.face_analyzer._samples or len(self.face_analyzer._samples[tid]) == 0:
                                     self.face_analyzer.analyze_crop(tid, crop, box_offset=(px1, py1), force=True, person_conf=p_conf)
                                 age, age_group, gender, conf = self.face_analyzer.get_final_estimate(tid)
+                                if age is not None or gender in ("male", "female"):
+                                    self._track_demographics[tid] = (age, age_group, gender, conf)
                             else:
                                 age, age_group, gender, conf = None, "unknown", "unknown", None
                                 self.face_analyzer.cleanup_track(tid)
@@ -390,6 +396,7 @@ class CameraWorker:
                         for k in stale_ids:
                             self._track_meta.pop(k, None)
                             self._track_hits.pop(k, None)
+                            self._track_demographics.pop(k, None)
                             self.face_analyzer.cleanup_track(k)
                         last_cleanup = time.time()
 
@@ -461,9 +468,13 @@ class CameraWorker:
                             tid = person["track_id"]
                             p_conf = person.get("conf")
                             age, age_group, gender, conf = self.face_analyzer.get_current_estimate(tid)
-                            
+                            if age is None and gender not in ("male", "female"):
+                                cached = self._track_demographics.get(tid)
+                                if cached is not None:
+                                    age, age_group, gender, conf = cached
+
                             age_text = f"{age}y" if age is not None else "?y"
-                            gender_text = gender.upper()[:1] if gender in ("male", "female") else "?"
+                            gender_text = gender.capitalize() if gender in ("male", "female") else "?"
                             model_badge = "MiVOLO" if self.face_analyzer.active_model == "mivolo_v2" else "IFACE"
                             conf_badge = f" ({p_conf:.2f})" if p_conf is not None else ""
                             tag_text = f"ID #{tid}{conf_badge} | {age_text} | {gender_text} [{model_badge}]"
@@ -497,10 +508,13 @@ class CameraWorker:
                                 for lx, ly in face_info.get("landmarks", []):
                                     cv2.circle(annotated, (lx, ly), 2, (0, 255, 255), -1)
 
-                                f_age = face_info.get("age")
+                                f_age = face_info.get("age") or age
                                 f_gen = face_info.get("gender", "unknown")
+                                if f_gen not in ("male", "female") and gender in ("male", "female"):
+                                    f_gen = gender
                                 f_conf = face_info.get("confidence", 0.0)
-                                f_tag = f"FACE: {f_age}y {f_gen[:1].upper()} ({f_conf:.2f})" if f_age else f"FACE ({f_conf:.2f})"
+                                f_gen_label = f_gen.capitalize() if f_gen in ("male", "female") else "?"
+                                f_tag = f"FACE: {f_age}y {f_gen_label} ({f_conf:.2f})" if f_age else f"FACE ({f_conf:.2f})"
                                 (ftw, fth), _ = cv2.getTextSize(f_tag, cv2.FONT_HERSHEY_SIMPLEX, 0.35, 1)
                                 cv2.rectangle(annotated, (fx1, max(14, fy1) - fth - 4), (fx1 + ftw + 4, max(14, fy1)), (255, 200, 0), -1)
                                 cv2.putText(

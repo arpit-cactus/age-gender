@@ -37,6 +37,24 @@ for i in {1..20}; do
     sleep 1
 done
 
+# Ensure Next.js has a clean, up-to-date production build
+NEEDS_BUILD=0
+BUILD_ID_FILE="frontend/.next/BUILD_ID"
+if [ ! -f "$BUILD_ID_FILE" ] || [ -d "frontend/.next/server/vendor-chunks" ] || grep -q "eval-source-map" "frontend/.next/server/webpack-runtime.js" 2>/dev/null; then
+    NEEDS_BUILD=1
+elif [ -n "$(find frontend/app frontend/components frontend/lib frontend/public frontend/next.config.js frontend/package.json -newer "$BUILD_ID_FILE" 2>/dev/null | head -n 1)" ]; then
+    NEEDS_BUILD=1
+fi
+
+if [ "$NEEDS_BUILD" -eq 1 ]; then
+    echo "Building Next.js frontend (missing, stale, or dev-contaminated .next)..."
+    rm -rf frontend/.next
+    if ! (cd frontend && npm run build); then
+        echo "ERROR: Frontend production build failed."
+        exit 1
+    fi
+fi
+
 # Start Next.js frontend
 cd frontend
 npm run start &
