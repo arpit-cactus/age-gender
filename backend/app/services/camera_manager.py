@@ -94,33 +94,40 @@ class CameraManager:
             return True
 
     def update_camera_config(self, camera_id: int, db: Session):
+        needs_restart = False
         with self._lock:
             worker = self._workers.get(camera_id)
             if worker:
                 cam = db.query(Camera).filter(Camera.id == camera_id).first()
                 if cam:
-                    lines = []
-                    if cam.lines_json:
-                        try:
-                            import json
-                            lines = json.loads(cam.lines_json)
-                        except Exception:
-                            pass
-                    if not lines and cam.line_x1 is not None and cam.line_y1 is not None and cam.line_x2 is not None and cam.line_y2 is not None:
-                        lines = [{
-                            "id": "line-1",
-                            "name": "Line 1",
-                            "x1": cam.line_x1,
-                            "y1": cam.line_y1,
-                            "x2": cam.line_x2,
-                            "y2": cam.line_y2,
-                            "in_direction": cam.in_direction or "right"
-                        }]
-                    line = (lines[0]["x1"], lines[0]["y1"], lines[0]["x2"], lines[0]["y2"]) if lines else None
-                    roi = None
-                    if cam.roi_x1 is not None and cam.roi_y1 is not None and cam.roi_x2 is not None and cam.roi_y2 is not None:
-                        roi = (cam.roi_x1, cam.roi_y1, cam.roi_x2, cam.roi_y2)
-                    worker.update_config(lines=lines, line=line, roi=roi, in_direction=cam.in_direction)
+                    if cam.source != worker.source:
+                        needs_restart = True
+                    else:
+                        lines = []
+                        if cam.lines_json:
+                            try:
+                                import json
+                                lines = json.loads(cam.lines_json)
+                            except Exception:
+                                pass
+                        if not lines and cam.line_x1 is not None and cam.line_y1 is not None and cam.line_x2 is not None and cam.line_y2 is not None:
+                            lines = [{
+                                "id": "line-1",
+                                "name": "Line 1",
+                                "x1": cam.line_x1,
+                                "y1": cam.line_y1,
+                                "x2": cam.line_x2,
+                                "y2": cam.line_y2,
+                                "in_direction": cam.in_direction or "right"
+                            }]
+                        line = (lines[0]["x1"], lines[0]["y1"], lines[0]["x2"], lines[0]["y2"]) if lines else None
+                        roi = None
+                        if cam.roi_x1 is not None and cam.roi_y1 is not None and cam.roi_x2 is not None and cam.roi_y2 is not None:
+                            roi = (cam.roi_x1, cam.roi_y1, cam.roi_x2, cam.roi_y2)
+                        worker.update_config(lines=lines, line=line, roi=roi, in_direction=cam.in_direction)
+        if needs_restart:
+            self.stop_camera(camera_id, db)
+            self.start_camera(camera_id, db)
 
     def sync_all_settings(self):
         """Immediately pushes updated system settings to all running camera workers."""

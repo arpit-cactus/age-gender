@@ -22,6 +22,7 @@ import {
   Crop,
   X,
   Loader2,
+  Pencil,
 } from "lucide-react";
 
 export default function CamerasPage() {
@@ -30,8 +31,9 @@ export default function CamerasPage() {
   const [cameras, setCameras] = useState<Camera[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
 
-  // Add camera modal state
+  // Add / Edit camera modal state
   const [showAddModal, setShowAddModal] = useState(false);
+  const [editingCamera, setEditingCamera] = useState<Camera | null>(null);
   const [camName, setCamName] = useState("");
   const [camSource, setCamSource] = useState("");
   const [camDirection, setCamDirection] = useState<"left" | "right">("right");
@@ -81,23 +83,50 @@ export default function CamerasPage() {
     }
   };
 
-  const handleCreateCamera = async (e: React.FormEvent) => {
+  const openAddModal = () => {
+    setEditingCamera(null);
+    setCamName("");
+    setCamSource("");
+    setCamDirection("right");
+    setErrorMsg(null);
+    setShowAddModal(true);
+  };
+
+  const openEditModal = (cam: Camera) => {
+    setEditingCamera(cam);
+    setCamName(cam.name);
+    setCamSource(cam.source);
+    setCamDirection(cam.in_direction || "right");
+    setErrorMsg(null);
+    setShowAddModal(true);
+  };
+
+  const handleSaveCamera = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
     setErrorMsg(null);
 
     try {
-      await api.createCamera({
-        name: camName,
-        source: camSource,
-        in_direction: camDirection,
-      });
+      if (editingCamera) {
+        await api.updateCamera(editingCamera.id, {
+          name: camName.trim(),
+          source: camSource.trim(),
+          in_direction: camDirection,
+        });
+      } else {
+        await api.createCamera({
+          name: camName.trim(),
+          source: camSource.trim(),
+          in_direction: camDirection,
+        });
+      }
       setShowAddModal(false);
+      setEditingCamera(null);
       setCamName("");
       setCamSource("");
       loadCameras();
     } catch (err: any) {
-      setErrorMsg(err.message || "Failed to create camera");
+      setErrorMsg(err.message || (editingCamera ? "Failed to update camera" : "Failed to create camera"));
     } finally {
       setSubmitting(false);
     }
@@ -170,7 +199,7 @@ export default function CamerasPage() {
 
           <button
             type="button"
-            onClick={() => setShowAddModal(true)}
+            onClick={openAddModal}
             className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg shadow-xs transition-colors flex-shrink-0"
           >
             <Plus className="h-4 w-4" />
@@ -197,7 +226,7 @@ export default function CamerasPage() {
               </p>
               <button
                 type="button"
-                onClick={() => setShowAddModal(true)}
+                onClick={openAddModal}
                 className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg shadow-xs inline-flex items-center gap-2"
               >
                 <Plus className="h-4 w-4" />
@@ -332,14 +361,24 @@ export default function CamerasPage() {
                         </Link>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => setDeleteId(cam.id)}
-                        title="Delete camera"
-                        className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => openEditModal(cam)}
+                          title="Edit camera details"
+                          className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
+                        >
+                          <Pencil className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeleteId(cam.id)}
+                          title="Delete camera"
+                          className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -349,7 +388,7 @@ export default function CamerasPage() {
         </main>
       </div>
 
-      {/* Add Camera Modal */}
+      {/* Add / Edit Camera Modal */}
       {showAddModal && (
         <div
           role="dialog"
@@ -357,17 +396,23 @@ export default function CamerasPage() {
           aria-labelledby="add-camera-title"
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 animate-in fade-in duration-150"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setShowAddModal(false);
+            if (e.target === e.currentTarget) {
+              setShowAddModal(false);
+              setEditingCamera(null);
+            }
           }}
         >
           <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100 mb-4">
               <h3 id="add-camera-title" className="text-base font-bold text-slate-900">
-                Add New Camera Stream
+                {editingCamera ? `Edit Camera #${editingCamera.id}` : "Add New Camera Stream"}
               </h3>
               <button
                 type="button"
-                onClick={() => setShowAddModal(false)}
+                onClick={() => {
+                  setShowAddModal(false);
+                  setEditingCamera(null);
+                }}
                 className="p-1 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-slate-100"
               >
                 <X className="h-4 w-4" />
@@ -375,7 +420,9 @@ export default function CamerasPage() {
             </div>
 
             <p className="text-xs text-slate-500 mb-4">
-              Enter the RTSP stream URL, local webcam index (e.g. 0), or video file path.
+              {editingCamera
+                ? "Update the camera name, RTSP stream URL, or direction. Running streams will reconnect automatically if the source changes."
+                : "Enter the RTSP stream URL, local webcam index (e.g. 0), or video file path."}
             </p>
 
             {errorMsg && (
@@ -384,7 +431,7 @@ export default function CamerasPage() {
               </div>
             )}
 
-            <form onSubmit={handleCreateCamera} className="space-y-4">
+            <form onSubmit={handleSaveCamera} className="space-y-4">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Camera Name
@@ -433,7 +480,10 @@ export default function CamerasPage() {
               <div className="mt-6 flex items-center justify-end gap-2.5 pt-4 border-t border-slate-100">
                 <button
                   type="button"
-                  onClick={() => setShowAddModal(false)}
+                  onClick={() => {
+                    setShowAddModal(false);
+                    setEditingCamera(null);
+                  }}
                   className="px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg transition-colors"
                 >
                   Cancel
@@ -443,7 +493,13 @@ export default function CamerasPage() {
                   disabled={submitting}
                   className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg shadow-xs transition-colors disabled:opacity-50"
                 >
-                  {submitting ? "Adding..." : "Add Camera"}
+                  {submitting
+                    ? editingCamera
+                      ? "Saving..."
+                      : "Adding..."
+                    : editingCamera
+                    ? "Save Changes"
+                    : "Add Camera"}
                 </button>
               </div>
             </form>
