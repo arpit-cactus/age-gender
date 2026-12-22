@@ -67,6 +67,10 @@ if mysql -u root -e "SELECT 1;" >/dev/null 2>&1; then
     MYSQL_CMD="mysql -u root"
     echo "   Connected as root (no password)."
 
+elif mysql -h 127.0.0.1 -u root -e "SELECT 1;" >/dev/null 2>&1; then
+    MYSQL_CMD="mysql -h 127.0.0.1 -u root"
+    echo "   Connected as root via TCP 127.0.0.1 (XAMPP/MariaDB)."
+
 elif sudo mysql -u root -e "SELECT 1;" >/dev/null 2>&1; then
     MYSQL_CMD="sudo mysql -u root"
     echo "   Connected via sudo (auth_socket / Ubuntu default)."
@@ -75,15 +79,19 @@ elif [ -n "$MYSQL_PWD" ] && mysql -u root -p"$MYSQL_PWD" -e "SELECT 1;" >/dev/nu
     MYSQL_CMD="mysql -u root -p$MYSQL_PWD"
     echo "   Connected as root with MYSQL_PWD env var."
 
+elif [ -n "$MYSQL_PWD" ] && mysql -h 127.0.0.1 -u root -p"$MYSQL_PWD" -e "SELECT 1;" >/dev/null 2>&1; then
+    MYSQL_CMD="mysql -h 127.0.0.1 -u root -p$MYSQL_PWD"
+    echo "   Connected as root via TCP 127.0.0.1 with MYSQL_PWD env var."
+
 else
     echo ""
     echo "   Could not connect to MySQL automatically."
     echo "   Enter the MySQL root password (leave blank and press Enter if none):"
     read -rs DB_PASS
     if [ -z "$DB_PASS" ]; then
-        MYSQL_CMD="mysql -u root"
+        MYSQL_CMD="mysql -h 127.0.0.1 -u root"
     else
-        MYSQL_CMD="mysql -u root -p$DB_PASS"
+        MYSQL_CMD="mysql -h 127.0.0.1 -u root -p$DB_PASS"
     fi
     if ! $MYSQL_CMD -e "SELECT 1;" >/dev/null 2>&1; then
         echo "   ERROR: Could not connect to MySQL with the provided credentials."
