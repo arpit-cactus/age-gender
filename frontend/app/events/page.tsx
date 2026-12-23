@@ -2,7 +2,16 @@
 
 import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { useRouter } from "next/navigation";
-import { api, User, Camera, CountEvent, formatInAppTimezone } from "@/lib/api";
+import {
+  api,
+  User,
+  Camera,
+  CountEvent,
+  formatInAppTimezone,
+  getDayBoundsInTimezone,
+  getAppTimezone,
+  DEFAULT_APP_TIMEZONE,
+} from "@/lib/api";
 import { Sidebar } from "@/components/Sidebar";
 import { MobileMenuButton } from "@/components/MobileMenuButton";
 import { CustomDateRangeModal } from "@/components/CustomDateRangeModal";
@@ -44,6 +53,8 @@ export default function EventsPage() {
   const [totalPages, setTotalPages] = useState<number>(1);
   const [events, setEvents] = useState<CountEvent[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [appTimezone, setAppTimezoneState] = useState<string>(DEFAULT_APP_TIMEZONE);
+  const [pollIntervalSec, setPollIntervalSec] = useState<number>(5);
 
   // Extract available lines for the selected camera or across all cameras
   const availableLines = useMemo(() => {
@@ -69,12 +80,11 @@ export default function EventsPage() {
   const getTimeBounds = useCallback(() => {
     const now = new Date();
     if (dateRange === "today") {
-      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
-      return { from: start.toISOString(), to: now.toISOString() };
+      const { startIso, endIso } = getDayBoundsInTimezone(0, appTimezone);
+      return { from: startIso, to: endIso };
     } else if (dateRange === "yesterday") {
-      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 0, 0, 0);
-      const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 23, 59, 59);
-      return { from: start.toISOString(), to: end.toISOString() };
+      const { startIso, endIso } = getDayBoundsInTimezone(1, appTimezone);
+      return { from: startIso, to: endIso };
     } else if (dateRange === "last7days") {
       const start = new Date(now.getTime() - 7 * 24 * 3600 * 1000);
       return { from: start.toISOString(), to: now.toISOString() };
@@ -82,15 +92,20 @@ export default function EventsPage() {
       return { from: customFrom, to: customTo };
     }
     return { from: null, to: null };
-  }, [dateRange, customFrom, customTo]);
+  }, [dateRange, customFrom, customTo, appTimezone]);
 
   useEffect(() => {
+    setAppTimezoneState(getAppTimezone());
     async function init() {
       try {
         const user = await api.getMe();
         setCurrentUser(user);
         const cams = await api.getCameras();
         setCameras(cams);
+        api.getSettings().then((s) => {
+          if (s?.timezone) setAppTimezoneState(s.timezone);
+          if (s?.poll_interval_sec) setPollIntervalSec(s.poll_interval_sec);
+        }).catch(() => {});
       } catch (err) {
         router.push("/login");
       }
@@ -98,8 +113,8 @@ export default function EventsPage() {
     init();
   }, [router]);
 
-  const loadEvents = useCallback(async () => {
-    setIsLoading(true);
+  const loadEvents = useCallback(async (showSpinner = true) => {
+    if (showSpinner) setIsLoading(true);
     try {
       const { from, to } = getTimeBounds();
       const res = await api.getEvents({
@@ -119,13 +134,22 @@ export default function EventsPage() {
     } catch (err) {
       console.error("Failed to load events:", err);
     } finally {
-      setIsLoading(false);
+      if (showSpinner) setIsLoading(false);
     }
   }, [selectedCameraId, selectedLineId, direction, ageGroup, gender, getTimeBounds, page]);
 
   useEffect(() => {
-    loadEvents();
+    loadEvents(true);
   }, [loadEvents]);
+
+  // Auto-refresh Event History when viewing Today on page 1
+  useEffect(() => {
+    if (dateRange !== "today" || page !== 1) return;
+    const timer = setInterval(() => {
+      loadEvents(false);
+    }, pollIntervalSec * 1000);
+    return () => clearInterval(timer);
+  }, [dateRange, page, pollIntervalSec, loadEvents]);
 
   const handleExportCsv = () => {
     const { from, to } = getTimeBounds();

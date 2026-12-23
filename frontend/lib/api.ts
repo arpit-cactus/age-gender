@@ -207,8 +207,8 @@ export function getDayBoundsInTimezone(
   const y = tzNow.getUTCFullYear();
   const m = tzNow.getUTCMonth();
   const d = tzNow.getUTCDate() - daysAgo;
-  const startUtcMs = Date.UTC(y, m, d, 0, 0, 0) - offsetMs;
-  const endUtcMs = daysAgo === 0 ? now.getTime() : Date.UTC(y, m, d, 23, 59, 59) - offsetMs;
+  const startUtcMs = Date.UTC(y, m, d, 0, 0, 0, 0) - offsetMs;
+  const endUtcMs = Date.UTC(y, m, d, 23, 59, 59, 999) - offsetMs;
   return {
     startIso: new Date(startUtcMs).toISOString(),
     endIso: new Date(endUtcMs).toISOString(),
