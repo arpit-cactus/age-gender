@@ -55,6 +55,24 @@ class MiVOLOEngine:
                 import torch
                 from transformers import AutoModelForImageClassification, AutoImageProcessor, AutoConfig
 
+                # Compatibility shim for timm >= 0.9/1.0 where remap_checkpoint was removed from _helpers
+                try:
+                    import timm.models._helpers as _timm_helpers
+                    if not hasattr(_timm_helpers, "remap_checkpoint"):
+                        def _remap_checkpoint(model, state_dict, allow_reshape=True):
+                            out_dict = {}
+                            for (ka, va), (kb, vb) in zip(model.state_dict().items(), state_dict.items()):
+                                if va.shape != vb.shape:
+                                    if allow_reshape and va.numel() == vb.numel():
+                                        vb = vb.reshape(va.shape)
+                                    else:
+                                        raise ValueError(f"Tensor shape mismatch {ka}: {va.shape} vs {kb}: {vb.shape}")
+                                out_dict[ka] = vb
+                            return out_dict
+                        _timm_helpers.remap_checkpoint = _remap_checkpoint
+                except Exception:
+                    pass
+
                 if self._custom_device:
                     self.device = self._custom_device
                 else:
