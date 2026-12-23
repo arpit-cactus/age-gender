@@ -358,7 +358,7 @@ class CameraWorker:
                     ffmpeg_proc = subprocess.Popen(
                         cmd,
                         stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
                         bufsize=10**7,
                     )
                     print(f"[Camera {self.camera_id}] FFmpeg RTSP pipe opened (TCP, isolated H.264 decoder)")
@@ -442,6 +442,38 @@ class CameraWorker:
                 )
                 reader_thread.start()
 
+            # Background face/demographic worker so InsightFace + MiVOLO never block the 15 FPS stream
+            face_stop = threading.Event()
+            face_cond = threading.Condition()
+            pending_face_jobs: dict = {}
+
+            def _face_worker_loop():
+                while not self._stop_event.is_set() and not face_stop.is_set():
+                    job = None
+                    with face_cond:
+                        while not pending_face_jobs and not self._stop_event.is_set() and not face_stop.is_set():
+                            face_cond.wait(timeout=0.5)
+                        if pending_face_jobs:
+                            tid_key = next(iter(pending_face_jobs))
+                            job = pending_face_jobs.pop(tid_key)
+                    if job is None:
+                        continue
+                    j_tid, j_crop, j_offset, j_pconf = job
+                    try:
+                        self.face_analyzer.analyze_crop(j_tid, j_crop, box_offset=j_offset, person_conf=j_pconf)
+                        c_age, c_grp, c_gen, c_conf = self.face_analyzer.get_current_estimate(j_tid)
+                        if c_age is not None or c_gen in ("male", "female"):
+                            self._track_demographics[j_tid] = (c_age, c_grp, c_gen, c_conf)
+                    except Exception:
+                        pass
+
+            face_thread = threading.Thread(
+                target=_face_worker_loop,
+                daemon=True,
+                name=f"cam-face-{self.camera_id}",
+            )
+            face_thread.start()
+
             last_processed_seq = 0
 
             try:
@@ -480,7 +512,7 @@ class CameraWorker:
                             break
 
                     with self._frame_lock:
-                        self._latest_frame = frame.copy()
+                        self._latest_frame = frame
 
                     # Detect and track people
                     tracked_people = self.detector.track(frame)
@@ -513,10 +545,10 @@ class CameraWorker:
                         valid_people.append(person)
 
                         px1, py1, px2, py2 = person["bbox"]
-                        self.face_analyzer.analyze_crop(tid, crop, box_offset=(px1, py1), person_conf=p_conf)
-                        cur_age, cur_age_group, cur_gender, cur_conf = self.face_analyzer.get_current_estimate(tid)
-                        if cur_age is not None or cur_gender in ("male", "female"):
-                            self._track_demographics[tid] = (cur_age, cur_age_group, cur_gender, cur_conf)
+                        if len(self.face_analyzer._samples.get(tid, [])) < self.face_analyzer.max_samples:
+                            with face_cond:
+                                pending_face_jobs[tid] = (tid, crop, (px1, py1), p_conf)
+                                face_cond.notify()
 
                         # Check line crossing using ByteTrack trajectory & segment intersection
                         crossing_res = self.counter.check_crossing(tid, cx, cy, bx, by)
@@ -549,6 +581,8 @@ class CameraWorker:
                             self._track_meta.pop(k, None)
                             self._track_hits.pop(k, None)
                             self._track_demographics.pop(k, None)
+                            with face_cond:
+                                pending_face_jobs.pop(k, None)
                             self.face_analyzer.cleanup_track(k)
                         last_cleanup = time.time()
 
@@ -557,8 +591,13 @@ class CameraWorker:
                         is_monitoring = self._monitor_clients > 0
 
                     if is_monitoring:
-                        h, w = frame.shape[:2]
-                        annotated = frame.copy()
+                        src_h, src_w = frame.shape[:2]
+                        scale = (1024.0 / src_w) if src_w > 1024 else 1.0
+                        if scale < 1.0:
+                            annotated = cv2.resize(frame, (1024, int(src_h * scale)), interpolation=cv2.INTER_LINEAR)
+                        else:
+                            annotated = frame.copy()
+                        h, w = annotated.shape[:2]
 
                         # 1. Draw ROI if configured
                         if self.roi is not None:
@@ -616,7 +655,9 @@ class CameraWorker:
 
                         # 3. Draw Tracked People with ByteTrack trails & gender-colored face annotations
                         for person in valid_people:
-                            px1, py1, px2, py2 = person["bbox"]
+                            raw_px1, raw_py1, raw_px2, raw_py2 = person["bbox"]
+                            px1, py1 = int(raw_px1 * scale), int(raw_py1 * scale)
+                            px2, py2 = int(raw_px2 * scale), int(raw_py2 * scale)
                             tid = person["track_id"]
                             p_conf = person.get("conf")
                             age, age_group, gender, conf = self.face_analyzer.get_current_estimate(tid)
@@ -654,7 +695,9 @@ class CameraWorker:
                             # Exact Face Bounding Box & Landmarks Overlay (Blue=Male, Pink=Female)
                             face_info = self.face_analyzer.get_latest_face_info(tid)
                             if face_info is not None:
-                                fx1, fy1, fx2, fy2 = face_info["box"]
+                                raw_fx1, raw_fy1, raw_fx2, raw_fy2 = face_info["box"]
+                                fx1, fy1 = int(raw_fx1 * scale), int(raw_fy1 * scale)
+                                fx2, fy2 = int(raw_fx2 * scale), int(raw_fy2 * scale)
                                 f_age = face_info.get("age") or age
                                 f_gen = face_info.get("gender", "unknown")
                                 if f_gen not in ("male", "female") and gender in ("male", "female"):
@@ -673,7 +716,7 @@ class CameraWorker:
                                 cv2.rectangle(annotated, (fx1, fy1), (fx2, fy2), face_color, 3)
 
                                 for lx, ly in face_info.get("landmarks", []):
-                                    cv2.circle(annotated, (lx, ly), 2, (0, 255, 255), -1)
+                                    cv2.circle(annotated, (int(lx * scale), int(ly * scale)), 2, (0, 255, 255), -1)
 
                                 if f_gen in ("male", "female") and f_age is not None:
                                     f_tag = f"{f_gen.capitalize()}, {f_age} yrs"
@@ -705,16 +748,8 @@ class CameraWorker:
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 180), 1, cv2.LINE_AA
                         )
 
-                        # Optimize stream frame: downscale to max 1024px width and encode at 70 quality
-                        # Delivers crisp clarity on fullscreen monitors while keeping bandwidth light (~40KB/frame)
-                        stream_frame = annotated
-                        sh, sw = stream_frame.shape[:2]
-                        if sw > 1024:
-                            scale = 1024.0 / sw
-                            stream_frame = cv2.resize(stream_frame, (1024, int(sh * scale)), interpolation=cv2.INTER_AREA)
-
-                        # Encode JPEG for live stream
-                        success, enc = cv2.imencode(".jpg", stream_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+                        # Encode JPEG directly from already-scaled annotated frame
+                        success, enc = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
                         if success:
                             with self._monitor_lock:
                                 self._latest_annotated_frame = enc.tobytes()
@@ -735,10 +770,14 @@ class CameraWorker:
                 self._set_camera_status("error", err_msg)
             finally:
                 reader_stop.set()
+                face_stop.set()
                 with grab_cond:
                     grab_cond.notify_all()
+                with face_cond:
+                    face_cond.notify_all()
                 if reader_thread is not None:
                     reader_thread.join(timeout=2.0)
+                face_thread.join(timeout=2.0)
                 if ffmpeg_proc is not None:
                     try:
                         ffmpeg_proc.terminate()
