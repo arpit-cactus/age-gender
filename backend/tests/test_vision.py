@@ -256,3 +256,21 @@ def test_worker_static_ghost_filter():
         cx = 0.20 + (0.01 * i if i < 4 else 0.04)
         meta_real = worker._update_track_meta(tid=18, cx=cx, cy=0.50, p_conf=0.50)
     assert meta_real["is_static_ghost"] is False
+
+
+def test_read_ppm_frame():
+    import io
+    from backend.app.vision.worker import _read_ppm_frame
+
+    # 2x2 RGB image: top-left red (255,0,0), top-right green (0,255,0), bottom-left blue (0,0,255), bottom-right white
+    rgb = bytes([
+        255, 0, 0,   0, 255, 0,
+        0, 0, 255,   255, 255, 255,
+    ])
+    stream = io.BytesIO(b"P6\n2 2\n255\n" + rgb)
+    bgr = _read_ppm_frame(stream)
+    assert bgr is not None
+    assert bgr.shape == (2, 2, 3)
+    # RGB(255,0,0) -> BGR(0,0,255)
+    assert tuple(bgr[0, 0]) == (0, 0, 255)
+    assert tuple(bgr[1, 0]) == (255, 0, 0)

@@ -160,7 +160,7 @@ class LineTrafficStat(BaseModel):
 # System Settings Schemas
 class SystemSettingsModel(BaseModel):
     poll_interval_sec: int = 5
-    process_fps: int = 10
+    process_fps: int = 15
     double_count_cooldown_sec: int = 10
     face_conf_threshold: float = 0.45
     person_conf_threshold: float = 0.35

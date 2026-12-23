@@ -182,7 +182,10 @@ def stream_camera_feed(
                     empty_cycles = 0
                     yield (
                         b"--frame\r\n"
-                        b"Content-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        + f"Content-Length: {len(frame_bytes)}\r\n\r\n".encode("ascii")
+                        + frame_bytes
+                        + b"\r\n"
                     )
                 else:
                     empty_cycles += 1
@@ -192,9 +195,12 @@ def stream_camera_feed(
                         if raw_snap:
                             yield (
                                 b"--frame\r\n"
-                                b"Content-Type: image/jpeg\r\n\r\n" + raw_snap + b"\r\n"
+                                b"Content-Type: image/jpeg\r\n"
+                                + f"Content-Length: {len(raw_snap)}\r\n\r\n".encode("ascii")
+                                + raw_snap
+                                + b"\r\n"
                             )
-                time.sleep(0.04) # Smooth ~25Hz check with near-zero CPU; yields only when a new frame is ready
+                time.sleep(0.015) # ~66Hz check for smooth 15 FPS MJPEG delivery
         except (GeneratorExit, Exception):
             pass
         finally:

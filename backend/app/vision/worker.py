@@ -1,3 +1,6 @@
+import os
+import shutil
+import subprocess
 import threading
 import time
 from datetime import datetime, timezone
@@ -11,6 +14,47 @@ from ..models import Camera, CountEvent, SystemSetting
 from .detector import PersonDetector
 from .counter import LineCounter, MultiLineCounter
 from .face_analyzer import FaceAnalyzer
+
+def _read_exact(stream, n: int) -> Optional[bytes]:
+    """Reads exactly n bytes from a binary pipe, returning None on EOF."""
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_ppm_frame(stream) -> Optional[np.ndarray]:
+    """
+    Reads a single binary PPM (P6) frame from an ffmpeg image2pipe stdout stream
+    and returns a BGR numpy array without compression overhead.
+    """
+    tokens = []
+    while len(tokens) < 4:
+        line = stream.readline()
+        if not line:
+            return None
+        stripped = line.strip()
+        if not stripped or stripped.startswith(b"#"):
+            continue
+        for part in stripped.split():
+            if part.startswith(b"#"):
+                break
+            tokens.append(part)
+    if tokens[0] != b"P6":
+        return None
+    w = int(tokens[1])
+    h = int(tokens[2])
+    payload = _read_exact(stream, w * h * 3)
+    if payload is None:
+        return None
+    rgb = np.frombuffer(payload, dtype=np.uint8).reshape((h, w, 3))
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
 
 class CameraWorker:
     """
@@ -292,25 +336,53 @@ class CameraWorker:
             print(f"[Camera {self.camera_id}] Model pre-warm warning: {e}")
 
         while not self._stop_event.is_set():
-            cap = self._open_capture()
-            if cap is None:
-                err_msg = f"Unable to open video source: {self.source}"
-                print(f"[Camera {self.camera_id}] {err_msg}")
-                self._set_camera_status("error", err_msg)
-                for _ in range(10):
-                    if self._stop_event.is_set():
-                        return
-                    time.sleep(1.0)
-                continue
+            is_rtsp = self.source.startswith("rtsp://") or self.source.startswith("rtsps://")
+            use_ffmpeg_pipe = is_rtsp and (shutil.which("ffmpeg") is not None)
+
+            cap: Optional[cv2.VideoCapture] = None
+            ffmpeg_proc: Optional[subprocess.Popen] = None
+
+            if use_ffmpeg_pipe:
+                cmd = [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel", "error",
+                    "-rtsp_transport", "tcp",
+                    "-i", self.source,
+                    "-an", "-sn", "-dn",
+                    "-f", "image2pipe",
+                    "-vcodec", "ppm",
+                    "pipe:1",
+                ]
+                try:
+                    ffmpeg_proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        bufsize=10**7,
+                    )
+                    print(f"[Camera {self.camera_id}] FFmpeg RTSP pipe opened (TCP, isolated H.264 decoder)")
+                except Exception as e:
+                    print(f"[Camera {self.camera_id}] FFmpeg pipe launch failed ({e}), falling back to OpenCV...")
+                    ffmpeg_proc = None
+                    use_ffmpeg_pipe = False
+
+            if not use_ffmpeg_pipe:
+                cap = self._open_capture()
+                if cap is None:
+                    err_msg = f"Unable to open video source: {self.source}"
+                    print(f"[Camera {self.camera_id}] {err_msg}")
+                    self._set_camera_status("error", err_msg)
+                    for _ in range(10):
+                        if self._stop_event.is_set():
+                            return
+                        time.sleep(1.0)
+                    continue
 
             self._set_camera_status("running", None)
             last_cleanup = time.time()
 
-            is_live_stream = (
-                self.source.startswith("rtsp://")
-                or self.source.startswith("rtsps://")
-                or self.source.isdigit()
-            )
+            is_live_stream = is_rtsp or self.source.isdigit()
             reader_stop = threading.Event()
             grab_lock = threading.Lock()
             grab_cond = threading.Condition(grab_lock)
@@ -323,29 +395,43 @@ class CameraWorker:
             }
 
             def _reader_loop():
-                while not self._stop_event.is_set() and not reader_stop.is_set():
-                    ok = cap.grab()
-                    if not ok:
-                        with grab_cond:
-                            grab_state["ended"] = True
-                            grab_cond.notify_all()
-                        break
-
-                    with grab_cond:
-                        need_retrieve = grab_state["consumed"] or grab_state["frame"] is None
-
-                    if need_retrieve:
-                        ok_ret, frm = cap.retrieve()
-                        if ok_ret and frm is not None:
+                if use_ffmpeg_pipe and ffmpeg_proc is not None and ffmpeg_proc.stdout is not None:
+                    while not self._stop_event.is_set() and not reader_stop.is_set():
+                        frm = _read_ppm_frame(ffmpeg_proc.stdout)
+                        if frm is None:
                             with grab_cond:
-                                grab_state["frame"] = frm
-                                grab_state["seq"] += 1
-                                grab_state["last_ts"] = time.time()
-                                grab_state["consumed"] = False
+                                grab_state["ended"] = True
                                 grab_cond.notify_all()
-                    else:
+                            break
                         with grab_cond:
+                            grab_state["frame"] = frm
+                            grab_state["seq"] += 1
                             grab_state["last_ts"] = time.time()
+                            grab_cond.notify_all()
+                elif cap is not None:
+                    while not self._stop_event.is_set() and not reader_stop.is_set():
+                        ok = cap.grab()
+                        if not ok:
+                            with grab_cond:
+                                grab_state["ended"] = True
+                                grab_cond.notify_all()
+                            break
+
+                        with grab_cond:
+                            need_retrieve = grab_state["consumed"] or grab_state["frame"] is None
+
+                        if need_retrieve:
+                            ok_ret, frm = cap.retrieve()
+                            if ok_ret and frm is not None:
+                                with grab_cond:
+                                    grab_state["frame"] = frm
+                                    grab_state["seq"] += 1
+                                    grab_state["last_ts"] = time.time()
+                                    grab_state["consumed"] = False
+                                    grab_cond.notify_all()
+                        else:
+                            with grab_cond:
+                                grab_state["last_ts"] = time.time()
 
             reader_thread: Optional[threading.Thread] = None
             if is_live_stream:
@@ -528,7 +614,7 @@ class CameraWorker:
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 230, 140), 1, cv2.LINE_AA
                                 )
 
-                        # 3. Draw Tracked People with ByteTrack trails & 3-in-1 capability tags
+                        # 3. Draw Tracked People with ByteTrack trails & gender-colored face annotations
                         for person in valid_people:
                             px1, py1, px2, py2 = person["bbox"]
                             tid = person["track_id"]
@@ -539,11 +625,11 @@ class CameraWorker:
                                 if cached is not None:
                                     age, age_group, gender, conf = cached
 
-                            age_text = f"{age}y" if age is not None else "?y"
-                            gender_text = gender.capitalize() if gender in ("male", "female") else "?"
+                            age_text = f"{age} yrs" if age is not None else "Scanning"
+                            gender_text = gender.capitalize() if gender in ("male", "female") else "Detecting"
+                            demo_text = f"{gender_text}, {age_text}" if (age is not None or gender in ("male", "female")) else "Detecting..."
                             model_badge = "MiVOLO" if self.face_analyzer.active_model == "mivolo_v2" else "IFACE"
-                            conf_badge = f" ({p_conf:.2f})" if p_conf is not None else ""
-                            tag_text = f"ID #{tid}{conf_badge} | {age_text} | {gender_text} [{model_badge}]"
+                            tag_text = f"ID #{tid} | {demo_text} [{model_badge}]"
 
                             # Draw ByteTrack motion trajectory trail
                             traj = self.counter.get_trajectory(tid)
@@ -557,35 +643,53 @@ class CameraWorker:
                             box_color = (60, 210, 100) # Emerald green for person body
                             cv2.rectangle(annotated, (px1, py1), (px2, py2), box_color, 2)
                             
-                            tag_y = max(22, py1)
-                            (tw, th), _ = cv2.getTextSize(tag_text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
-                            cv2.rectangle(annotated, (px1, tag_y - th - 6), (px1 + tw + 8, tag_y), (30, 30, 30), -1)
+                            tag_y = max(26, py1)
+                            (tw, th), _ = cv2.getTextSize(tag_text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+                            cv2.rectangle(annotated, (px1, tag_y - th - 10), (px1 + tw + 12, tag_y), (22, 24, 32), -1)
                             cv2.putText(
-                                annotated, tag_text, (px1 + 4, tag_y - 4),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA
+                                annotated, tag_text, (px1 + 6, tag_y - 5),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2, cv2.LINE_AA
                             )
 
-                            # Exact Face Bounding Box & Landmarks Overlay
+                            # Exact Face Bounding Box & Landmarks Overlay (Blue=Male, Pink=Female)
                             face_info = self.face_analyzer.get_latest_face_info(tid)
                             if face_info is not None:
                                 fx1, fy1, fx2, fy2 = face_info["box"]
-                                cv2.rectangle(annotated, (fx1, fy1), (fx2, fy2), (255, 200, 0), 2)
-                                
-                                for lx, ly in face_info.get("landmarks", []):
-                                    cv2.circle(annotated, (lx, ly), 2, (0, 255, 255), -1)
-
                                 f_age = face_info.get("age") or age
                                 f_gen = face_info.get("gender", "unknown")
                                 if f_gen not in ("male", "female") and gender in ("male", "female"):
                                     f_gen = gender
-                                f_conf = face_info.get("confidence", 0.0)
-                                f_gen_label = f_gen.capitalize() if f_gen in ("male", "female") else "?"
-                                f_tag = f"FACE: {f_age}y {f_gen_label} ({f_conf:.2f})" if f_age else f"FACE ({f_conf:.2f})"
-                                (ftw, fth), _ = cv2.getTextSize(f_tag, cv2.FONT_HERSHEY_SIMPLEX, 0.35, 1)
-                                cv2.rectangle(annotated, (fx1, max(14, fy1) - fth - 4), (fx1 + ftw + 4, max(14, fy1)), (255, 200, 0), -1)
+
+                                if f_gen == "male":
+                                    face_color = (255, 130, 30)   # Blue (BGR) for Male
+                                    text_color = (255, 255, 255)
+                                elif f_gen == "female":
+                                    face_color = (180, 105, 255)  # Pink (BGR) for Female
+                                    text_color = (255, 255, 255)
+                                else:
+                                    face_color = (0, 200, 255)    # Amber for Unknown
+                                    text_color = (0, 0, 0)
+
+                                cv2.rectangle(annotated, (fx1, fy1), (fx2, fy2), face_color, 3)
+
+                                for lx, ly in face_info.get("landmarks", []):
+                                    cv2.circle(annotated, (lx, ly), 2, (0, 255, 255), -1)
+
+                                if f_gen in ("male", "female") and f_age is not None:
+                                    f_tag = f"{f_gen.capitalize()}, {f_age} yrs"
+                                elif f_gen in ("male", "female"):
+                                    f_tag = f"{f_gen.capitalize()}"
+                                elif f_age is not None:
+                                    f_tag = f"{f_age} yrs"
+                                else:
+                                    f_tag = "Face"
+
+                                (ftw, fth), _ = cv2.getTextSize(f_tag, cv2.FONT_HERSHEY_SIMPLEX, 0.58, 2)
+                                pill_y = max(fth + 10, fy1)
+                                cv2.rectangle(annotated, (fx1, pill_y - fth - 10), (fx1 + ftw + 12, pill_y), face_color, -1)
                                 cv2.putText(
-                                    annotated, f_tag, (fx1 + 2, max(14, fy1) - 2),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 0, 0), 1, cv2.LINE_AA
+                                    annotated, f_tag, (fx1 + 6, pill_y - 5),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.58, text_color, 2, cv2.LINE_AA
                                 )
 
                         # 4. Status HUD Overlay
@@ -635,7 +739,17 @@ class CameraWorker:
                     grab_cond.notify_all()
                 if reader_thread is not None:
                     reader_thread.join(timeout=2.0)
-                cap.release()
+                if ffmpeg_proc is not None:
+                    try:
+                        ffmpeg_proc.terminate()
+                        ffmpeg_proc.wait(timeout=2.0)
+                    except Exception:
+                        try:
+                            ffmpeg_proc.kill()
+                        except Exception:
+                            pass
+                if cap is not None:
+                    cap.release()
 
         self._set_camera_status("stopped", None)
         print(f"Worker stopped for camera {self.camera_id}")

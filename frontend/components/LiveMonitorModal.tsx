@@ -392,7 +392,10 @@ export function LiveMonitorModal({ camera, isOpen, onClose }: LiveMonitorModalPr
               <span className="h-2 w-2 rounded-xs bg-emerald-500 inline-block" /> Person Box
             </span>
             <span className="flex items-center gap-1 text-[11px]">
-              <span className="h-2 w-2 rounded-xs bg-cyan-400 inline-block" /> Face Box
+              <span className="h-2 w-2 rounded-xs bg-blue-500 inline-block" /> Male Face
+            </span>
+            <span className="flex items-center gap-1 text-[11px]">
+              <span className="h-2 w-2 rounded-xs bg-pink-400 inline-block" /> Female Face
             </span>
             <span className="flex items-center gap-1 text-[11px]">
               <span className="h-2 w-2 rounded-xs bg-amber-400 inline-block" /> ByteTrack Trail

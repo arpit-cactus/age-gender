@@ -12,7 +12,7 @@ router = APIRouter(prefix="/settings", tags=["settings"])
 
 DEFAULTS = {
     "poll_interval_sec": 5,
-    "process_fps": 10,
+    "process_fps": 15,
     "double_count_cooldown_sec": 10,
     "face_conf_threshold": 0.45,
     "person_conf_threshold": 0.35,
