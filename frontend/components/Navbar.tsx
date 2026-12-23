@@ -67,12 +67,6 @@ export function Navbar({
             <h1 className="text-sm sm:text-base md:text-lg font-bold text-slate-900 tracking-tight truncate">
               {title}
             </h1>
-            {isLive && (
-              <span className="hidden md:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-medium bg-emerald-50 text-emerald-700 flex-shrink-0">
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                Live
-              </span>
-            )}
           </div>
 
           {/* Refresh button visible in top bar on small screens */}
