@@ -15,23 +15,23 @@ from .detector import PersonDetector
 from .counter import LineCounter, MultiLineCounter
 from .face_analyzer import FaceAnalyzer
 
-def _read_exact(stream, n: int) -> Optional[bytes]:
-    """Reads exactly n bytes from a binary pipe, returning None on EOF."""
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = stream.read(remaining)
-        if not chunk:
-            return None
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
+def _read_exact_into(stream, buf: bytearray) -> bool:
+    """Reads len(buf) bytes directly into a pre-allocated bytearray with zero extra copies."""
+    mv = memoryview(buf)
+    pos = 0
+    total = len(buf)
+    while pos < total:
+        n = stream.readinto(mv[pos:])
+        if not n:
+            return False
+        pos += n
+    return True
 
 
 def _read_ppm_frame(stream) -> Optional[np.ndarray]:
     """
     Reads a single binary PPM (P6) frame from an ffmpeg image2pipe stdout stream
-    and returns a BGR numpy array without compression overhead.
+    and returns a BGR numpy array with minimal memory allocations.
     """
     tokens = []
     while len(tokens) < 4:
@@ -49,10 +49,10 @@ def _read_ppm_frame(stream) -> Optional[np.ndarray]:
         return None
     w = int(tokens[1])
     h = int(tokens[2])
-    payload = _read_exact(stream, w * h * 3)
-    if payload is None:
+    buf = bytearray(w * h * 3)
+    if not _read_exact_into(stream, buf):
         return None
-    rgb = np.frombuffer(payload, dtype=np.uint8).reshape((h, w, 3))
+    rgb = np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 3))
     return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
 
@@ -343,14 +343,17 @@ class CameraWorker:
             ffmpeg_proc: Optional[subprocess.Popen] = None
 
             if use_ffmpeg_pipe:
+                pipe_fps = max(15, self._target_fps)
                 cmd = [
                     "ffmpeg",
                     "-hide_banner",
                     "-loglevel", "error",
                     "-rtsp_transport", "tcp",
                     "-noautorotate",
+                    "-threads", "2",
                     "-i", self.source,
                     "-an", "-sn", "-dn",
+                    "-vf", f"fps={pipe_fps}",
                     "-f", "image2pipe",
                     "-vcodec", "ppm",
                     "pipe:1",
