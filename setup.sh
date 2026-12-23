@@ -46,7 +46,14 @@ PYTHON_BIN="backend/.venv/bin/python"
 PIP_BIN="backend/.venv/bin/pip"
 
 echo "   Installing dependencies into backend/.venv..."
-$PIP_BIN install -q -r backend/requirements.txt
+PIP_USER=0 $PYTHON_BIN -m pip install -q -r backend/requirements.txt
+if ! $PYTHON_BIN -c "import lap" >/dev/null 2>&1; then
+    PIP_USER=0 $PYTHON_BIN -m pip install -q --ignore-installed "lap>=0.5.12"
+fi
+if ! $PYTHON_BIN -c "import mivolo" >/dev/null 2>&1; then
+    echo "   Installing MiVOLO v2 package into backend/.venv..."
+    PIP_USER=0 $PYTHON_BIN -m pip install -q --no-deps "git+https://github.com/WildChlamydia/MiVOLO.git"
+fi
 echo "   ✓ Python dependencies installed into backend/.venv."
 
 # 3. Setup MySQL Database & Seed Data
