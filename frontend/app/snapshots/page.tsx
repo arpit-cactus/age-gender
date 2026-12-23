@@ -169,7 +169,7 @@ export default function SnapshotsPage() {
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className="text-base sm:text-lg font-bold text-slate-900 tracking-tight truncate">
-                  Detection Snapshots
+                  AI Captures
                 </h1>
                 {dateRange === "today" && (
                   <span className="hidden sm:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-medium bg-emerald-50 text-emerald-700">

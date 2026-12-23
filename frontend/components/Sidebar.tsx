@@ -31,7 +31,7 @@ export function Sidebar({ currentUser, onLogout }: SidebarProps) {
   const navItems = [
     { name: "Dashboard", href: "/dashboard", icon: LayoutDashboard },
     { name: "Events & History", href: "/events", icon: History },
-    { name: "Snapshots", href: "/snapshots", icon: Camera },
+    { name: "AI Captures", href: "/snapshots", icon: Camera },
     ...(currentUser?.role === "admin"
       ? [
           { name: "Cameras", href: "/cameras", icon: Video },
