@@ -348,6 +348,7 @@ class CameraWorker:
                     "-hide_banner",
                     "-loglevel", "error",
                     "-rtsp_transport", "tcp",
+                    "-noautorotate",
                     "-i", self.source,
                     "-an", "-sn", "-dn",
                     "-f", "image2pipe",
