@@ -181,9 +181,9 @@ class CameraWorker:
         else:
             if self.source.startswith("rtsp://") or self.source.startswith("rtsps://"):
                 import os
-                # Low latency, no buffer bloat for smooth real-time RTSP
-                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;500000|stimeout;10000000"
-            cap = cv2.VideoCapture(self.source)
+                # Reliable TCP transport without aggressive packet-dropping flags (prevents H.264 macroblock smearing)
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;10000000"
+            cap = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG) if (self.source.startswith("rtsp://") or self.source.startswith("rtsps://")) else cv2.VideoCapture(self.source)
         
         if not cap.isOpened():
             return None
@@ -299,6 +299,46 @@ class CameraWorker:
             self._set_camera_status("running", None)
             last_cleanup = time.time()
 
+            is_live_stream = (
+                self.source.startswith("rtsp://")
+                or self.source.startswith("rtsps://")
+                or self.source.isdigit()
+            )
+            reader_stop = threading.Event()
+            grab_lock = threading.Lock()
+            grab_cond = threading.Condition(grab_lock)
+            grab_state = {
+                "frame": None,
+                "seq": 0,
+                "last_ts": time.time(),
+                "ended": False,
+            }
+
+            def _reader_loop():
+                while not self._stop_event.is_set() and not reader_stop.is_set():
+                    ok, frm = cap.read()
+                    if not ok or frm is None:
+                        with grab_cond:
+                            grab_state["ended"] = True
+                            grab_cond.notify_all()
+                        break
+                    with grab_cond:
+                        grab_state["frame"] = frm
+                        grab_state["seq"] += 1
+                        grab_state["last_ts"] = time.time()
+                        grab_cond.notify_all()
+
+            reader_thread: Optional[threading.Thread] = None
+            if is_live_stream:
+                reader_thread = threading.Thread(
+                    target=_reader_loop,
+                    daemon=True,
+                    name=f"cam-reader-{self.camera_id}",
+                )
+                reader_thread.start()
+
+            last_processed_seq = 0
+
             try:
                 while not self._stop_event.is_set():
                     t_start = time.time()
@@ -308,21 +348,27 @@ class CameraWorker:
                         self._sync_system_settings()
                         self._last_settings_sync = t_start
 
-                    # Drain stale buffer on RTSP to ensure real-time zero-lag live feed
-                    ret, frame = cap.read()
-                    if ret and (self.source.startswith("rtsp://") or self.source.startswith("rtsps://")):
-                        for _ in range(2):
-                            if not cap.grab():
+                    if is_live_stream:
+                        frame = None
+                        with grab_cond:
+                            if grab_state["seq"] <= last_processed_seq and not grab_state["ended"]:
+                                grab_cond.wait(timeout=0.5)
+                            if grab_state["ended"] and grab_state["seq"] <= last_processed_seq:
+                                print(f"[Camera {self.camera_id}] Stream disconnected or ended.")
                                 break
-                        ret2, fresh_frame = cap.retrieve()
-                        if ret2 and fresh_frame is not None:
-                            frame = fresh_frame
-
-                    if not ret or frame is None:
-                        if not self.source.isdigit() and not self.source.startswith("rtsp://"):
+                            if (time.time() - grab_state["last_ts"]) > 10.0:
+                                print(f"[Camera {self.camera_id}] Stream stalled (no frames for 10s). Reconnecting...")
+                                break
+                            if grab_state["frame"] is not None and grab_state["seq"] > last_processed_seq:
+                                frame = grab_state["frame"]
+                                last_processed_seq = grab_state["seq"]
+                        if frame is None:
+                            continue
+                    else:
+                        ret, frame = cap.read()
+                        if not ret or frame is None:
                             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                             ret, frame = cap.read()
-                        
                         if not ret or frame is None:
                             print(f"[Camera {self.camera_id}] Stream disconnected or ended.")
                             break
@@ -564,6 +610,11 @@ class CameraWorker:
                 print(f"[Camera {self.camera_id}] {err_msg}")
                 self._set_camera_status("error", err_msg)
             finally:
+                reader_stop.set()
+                with grab_cond:
+                    grab_cond.notify_all()
+                if reader_thread is not None:
+                    reader_thread.join(timeout=2.0)
                 cap.release()
 
         self._set_camera_status("stopped", None)
