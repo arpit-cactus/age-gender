@@ -181,17 +181,18 @@ class CameraWorker:
         else:
             if self.source.startswith("rtsp://") or self.source.startswith("rtsps://"):
                 import os
-                # Reliable TCP transport without aggressive packet-dropping flags (prevents H.264 macroblock smearing)
-                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;10000000"
+                # Reliable TCP transport with 4MB socket buffer so motion bitrate spikes never drop H.264 slices
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|buffer_size;4194304|stimeout;10000000"
             cap = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG) if (self.source.startswith("rtsp://") or self.source.startswith("rtsps://")) else cv2.VideoCapture(self.source)
         
         if not cap.isOpened():
             return None
         
-        try:
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        except Exception:
-            pass
+        if self.source.isdigit():
+            try:
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            except Exception:
+                pass
 
         w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -283,6 +284,12 @@ class CameraWorker:
         print(f"Worker started for camera {self.camera_id} with source: {self.source}")
         self._sync_system_settings()
         self._last_settings_sync = time.time()
+        # Pre-warm face/demographic models so the first person entering the frame never stalls the stream
+        try:
+            if not self.face_analyzer._initialized:
+                self.face_analyzer._init_model()
+        except Exception as e:
+            print(f"[Camera {self.camera_id}] Model pre-warm warning: {e}")
 
         while not self._stop_event.is_set():
             cap = self._open_capture()
@@ -312,21 +319,33 @@ class CameraWorker:
                 "seq": 0,
                 "last_ts": time.time(),
                 "ended": False,
+                "consumed": True,
             }
 
             def _reader_loop():
                 while not self._stop_event.is_set() and not reader_stop.is_set():
-                    ok, frm = cap.read()
-                    if not ok or frm is None:
+                    ok = cap.grab()
+                    if not ok:
                         with grab_cond:
                             grab_state["ended"] = True
                             grab_cond.notify_all()
                         break
+
                     with grab_cond:
-                        grab_state["frame"] = frm
-                        grab_state["seq"] += 1
-                        grab_state["last_ts"] = time.time()
-                        grab_cond.notify_all()
+                        need_retrieve = grab_state["consumed"] or grab_state["frame"] is None
+
+                    if need_retrieve:
+                        ok_ret, frm = cap.retrieve()
+                        if ok_ret and frm is not None:
+                            with grab_cond:
+                                grab_state["frame"] = frm
+                                grab_state["seq"] += 1
+                                grab_state["last_ts"] = time.time()
+                                grab_state["consumed"] = False
+                                grab_cond.notify_all()
+                    else:
+                        with grab_cond:
+                            grab_state["last_ts"] = time.time()
 
             reader_thread: Optional[threading.Thread] = None
             if is_live_stream:
@@ -362,6 +381,7 @@ class CameraWorker:
                             if grab_state["frame"] is not None and grab_state["seq"] > last_processed_seq:
                                 frame = grab_state["frame"]
                                 last_processed_seq = grab_state["seq"]
+                                grab_state["consumed"] = True
                         if frame is None:
                             continue
                     else:
