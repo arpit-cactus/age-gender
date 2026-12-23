@@ -123,3 +123,20 @@ def test_export_with_query_token():
     assert export_resp.status_code == 200
     assert "text/csv" in export_resp.headers.get("content-type", "")
     assert "Line ID" in export_resp.text
+
+
+def test_snapshots_list():
+    from backend.app.database import Base, engine
+    from backend.app.models import DetectionSnapshot
+    Base.metadata.create_all(bind=engine, tables=[DetectionSnapshot.__table__], checkfirst=True)
+
+    login_resp = client.post("/api/v1/auth/login", json={"email": "admin@camsense.ai", "password": "admin123"})
+    token = login_resp.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    resp = client.get("/api/v1/snapshots?page=1&limit=12", headers=headers)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "items" in data
+    assert "total" in data
+    assert isinstance(data["items"], list)

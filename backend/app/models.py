@@ -60,6 +60,22 @@ class CountEvent(Base):
     camera = relationship("Camera", back_populates="events")
 
 
+class DetectionSnapshot(Base):
+    __tablename__ = "detection_snapshots"
+
+    id = Column(BigInteger, primary_key=True, index=True, autoincrement=True)
+    camera_id = Column(Integer, ForeignKey("cameras.id", ondelete="CASCADE"), nullable=False, index=True)
+    track_id = Column(Integer, nullable=False)
+    age = Column(Integer, nullable=True)
+    age_group = Column(String(32), nullable=False, default="unknown")
+    gender = Column(String(16), nullable=False, default="unknown")
+    confidence = Column(Float, nullable=True)
+    image_filename = Column(String(255), nullable=False)
+    captured_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+
+    camera = relationship("Camera")
+
+
 class SystemSetting(Base):
     __tablename__ = "system_settings"
 

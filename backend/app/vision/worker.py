@@ -10,7 +10,7 @@ import numpy as np
 
 from ..config import settings
 from ..database import SessionLocal
-from ..models import Camera, CountEvent, SystemSetting
+from ..models import Camera, CountEvent, DetectionSnapshot, SystemSetting
 from .detector import PersonDetector
 from .counter import LineCounter, MultiLineCounter
 from .face_analyzer import FaceAnalyzer
@@ -113,6 +113,10 @@ class CameraWorker:
         self._track_hits: dict = {}
         self._track_meta: dict = {}
         self._track_demographics: dict = {}
+        self._saved_snapshot_tracks: set = set()
+        self._snapshots_dir: str = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "snapshots")
+        )
         
         self.detector = PersonDetector(conf_threshold=0.35)
         self.counter = MultiLineCounter(
@@ -296,6 +300,95 @@ class CameraWorker:
         finally:
             db.close()
 
+    def _save_detection_snapshot(
+        self,
+        frame: np.ndarray,
+        track_id: int,
+        person_bbox: Tuple[int, int, int, int],
+        age: Optional[int],
+        age_group: str,
+        gender: str,
+        confidence: Optional[float],
+    ):
+        """Renders an annotated snapshot image when age is estimated and records it in DB."""
+        if frame is None or frame.size == 0:
+            return
+        try:
+            os.makedirs(self._snapshots_dir, exist_ok=True)
+            src_h, src_w = frame.shape[:2]
+            scale = (1024.0 / src_w) if src_w > 1024 else 1.0
+            if scale < 1.0:
+                img = cv2.resize(frame, (1024, int(src_h * scale)), interpolation=cv2.INTER_LINEAR)
+            else:
+                img = frame.copy()
+
+            px1, py1, px2, py2 = [int(v * scale) for v in person_bbox]
+            cv2.rectangle(img, (px1, py1), (px2, py2), (60, 210, 100), 2)
+
+            gen_label = gender.capitalize() if gender in ("male", "female") else "Unknown"
+            age_label = f"{age} yrs" if age is not None else "? yrs"
+            demo_text = f"{gen_label}, {age_label}"
+            tag_text = f"ID #{track_id} | {demo_text}"
+
+            tag_y = max(26, py1)
+            (tw, th), _ = cv2.getTextSize(tag_text, cv2.FONT_HERSHEY_SIMPLEX, 0.58, 2)
+            cv2.rectangle(img, (px1, tag_y - th - 10), (px1 + tw + 12, tag_y), (22, 24, 32), -1)
+            cv2.putText(img, tag_text, (px1 + 6, tag_y - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 2, cv2.LINE_AA)
+
+            face_info = self.face_analyzer.get_latest_face_info(track_id)
+            if face_info is not None:
+                fx1, fy1, fx2, fy2 = [int(v * scale) for v in face_info["box"]]
+                if gender == "male":
+                    face_color, txt_color = (255, 130, 30), (255, 255, 255)
+                elif gender == "female":
+                    face_color, txt_color = (180, 105, 255), (255, 255, 255)
+                else:
+                    face_color, txt_color = (0, 200, 255), (0, 0, 0)
+
+                cv2.rectangle(img, (fx1, fy1), (fx2, fy2), face_color, 3)
+                for lx, ly in face_info.get("landmarks", []):
+                    cv2.circle(img, (int(lx * scale), int(ly * scale)), 2, (0, 255, 255), -1)
+
+                (ftw, fth), _ = cv2.getTextSize(demo_text, cv2.FONT_HERSHEY_SIMPLEX, 0.58, 2)
+                pill_y = max(fth + 10, fy1)
+                cv2.rectangle(img, (fx1, pill_y - fth - 10), (fx1 + ftw + 12, pill_y), face_color, -1)
+                cv2.putText(img, demo_text, (fx1 + 6, pill_y - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.58, txt_color, 2, cv2.LINE_AA)
+
+            now_utc = datetime.now(timezone.utc)
+            fname = f"cam{self.camera_id}_{int(now_utc.timestamp() * 1000)}_{track_id}.jpg"
+            fpath = os.path.join(self._snapshots_dir, fname)
+            ok, enc = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+            if not ok:
+                return
+            with open(fpath, "wb") as f:
+                f.write(enc.tobytes())
+
+            db = SessionLocal()
+            try:
+                snap = DetectionSnapshot(
+                    camera_id=self.camera_id,
+                    track_id=track_id,
+                    age=age,
+                    age_group=age_group,
+                    gender=gender,
+                    confidence=confidence,
+                    image_filename=fname,
+                    captured_at=now_utc.replace(tzinfo=None),
+                )
+                db.add(snap)
+                db.commit()
+            except Exception as db_err:
+                db.rollback()
+                print(f"Error saving snapshot DB row for camera {self.camera_id}: {db_err}")
+                try:
+                    os.remove(fpath)
+                except OSError:
+                    pass
+            finally:
+                db.close()
+        except Exception as e:
+            print(f"[Camera {self.camera_id}] Snapshot save error: {e}")
+
     def _update_track_meta(self, tid: int, cx: float, cy: float, p_conf: Optional[float]) -> dict:
         """
         Tracks persistence and displacement from birth to filter out stationary
@@ -462,12 +555,23 @@ class CameraWorker:
                             job = pending_face_jobs.pop(tid_key)
                     if job is None:
                         continue
-                    j_tid, j_crop, j_offset, j_pconf = job
+                    j_tid, j_crop, j_bbox, j_pconf, j_frame = job
                     try:
-                        self.face_analyzer.analyze_crop(j_tid, j_crop, box_offset=j_offset, person_conf=j_pconf)
+                        self.face_analyzer.analyze_crop(j_tid, j_crop, box_offset=(j_bbox[0], j_bbox[1]), person_conf=j_pconf)
                         c_age, c_grp, c_gen, c_conf = self.face_analyzer.get_current_estimate(j_tid)
                         if c_age is not None or c_gen in ("male", "female"):
                             self._track_demographics[j_tid] = (c_age, c_grp, c_gen, c_conf)
+                        if c_age is not None and j_tid not in self._saved_snapshot_tracks and j_frame is not None:
+                            self._saved_snapshot_tracks.add(j_tid)
+                            self._save_detection_snapshot(
+                                frame=j_frame,
+                                track_id=j_tid,
+                                person_bbox=j_bbox,
+                                age=c_age,
+                                age_group=c_grp,
+                                gender=c_gen,
+                                confidence=c_conf,
+                            )
                     except Exception:
                         pass
 
@@ -550,8 +654,9 @@ class CameraWorker:
 
                         px1, py1, px2, py2 = person["bbox"]
                         if len(self.face_analyzer._samples.get(tid, [])) < self.face_analyzer.max_samples:
+                            snap_frame = frame if tid not in self._saved_snapshot_tracks else None
                             with face_cond:
-                                pending_face_jobs[tid] = (tid, crop, (px1, py1), p_conf)
+                                pending_face_jobs[tid] = (tid, crop, (px1, py1, px2, py2), p_conf, snap_frame)
                                 face_cond.notify()
 
                         # Check line crossing using ByteTrack trajectory & segment intersection
@@ -585,6 +690,7 @@ class CameraWorker:
                             self._track_meta.pop(k, None)
                             self._track_hits.pop(k, None)
                             self._track_demographics.pop(k, None)
+                            self._saved_snapshot_tracks.discard(k)
                             with face_cond:
                                 pending_face_jobs.pop(k, None)
                             self.face_analyzer.cleanup_track(k)

@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .config import settings
 from .database import engine, Base, SessionLocal
 from .models import User
-from .routers import auth, cameras, stats, events, users, settings as settings_router
+from .routers import auth, cameras, stats, events, users, snapshots, settings as settings_router
 from .services.camera_manager import camera_manager
 
 @asynccontextmanager
@@ -62,6 +62,7 @@ app.include_router(cameras.router, prefix=API_V1_PREFIX)
 app.include_router(stats.router, prefix=API_V1_PREFIX)
 app.include_router(events.router, prefix=API_V1_PREFIX)
 app.include_router(users.router, prefix=API_V1_PREFIX)
+app.include_router(snapshots.router, prefix=API_V1_PREFIX)
 app.include_router(settings_router.router, prefix=API_V1_PREFIX)
 
 @app.get("/")

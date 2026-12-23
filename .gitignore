@@ -41,6 +41,7 @@ yarn-error.log*
 *.log
 *.sqlite3
 *.db
+backend/snapshots/
 
 # Operating System & IDE
 .DS_Store

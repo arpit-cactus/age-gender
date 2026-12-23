@@ -139,6 +139,27 @@ export interface PaginatedEvents {
   total_pages: number;
 }
 
+export interface DetectionSnapshot {
+  id: number;
+  camera_id: number;
+  camera_name?: string | null;
+  track_id: number;
+  age?: number | null;
+  age_group: string;
+  gender: "male" | "female" | "unknown";
+  confidence?: number | null;
+  image_url: string;
+  captured_at: string;
+}
+
+export interface PaginatedSnapshots {
+  items: DetectionSnapshot[];
+  total: number;
+  page: number;
+  limit: number;
+  total_pages: number;
+}
+
 export interface SystemSettings {
   poll_interval_sec: number;
   process_fps: number;
@@ -578,5 +599,40 @@ export const api = {
     });
     if (res?.timezone) setAppTimezone(res.timezone);
     return res;
+  },
+
+  // Detection Snapshots
+  async getSnapshots(filters: {
+    cameraId?: number | null;
+    ageGroup?: string | null;
+    gender?: string | null;
+    fromTime?: string | null;
+    toTime?: string | null;
+    page?: number;
+    limit?: number;
+  }): Promise<PaginatedSnapshots> {
+    const params = new URLSearchParams();
+    if (filters.cameraId) params.set("camera_id", filters.cameraId.toString());
+    if (filters.ageGroup) params.set("age_group", filters.ageGroup);
+    if (filters.gender) params.set("gender", filters.gender);
+    if (filters.fromTime) params.set("from", filters.fromTime);
+    if (filters.toTime) params.set("to", filters.toTime);
+    params.set("page", String(filters.page || 1));
+    params.set("limit", String(filters.limit || 24));
+    return request<PaginatedSnapshots>(`/snapshots?${params.toString()}`);
+  },
+
+  getSnapshotImageUrl(snapshotId: number): string {
+    const token = getAuthToken();
+    return `${API_BASE_URL}/snapshots/${snapshotId}/image${token ? `?token=${token}` : ""}`;
+  },
+
+  async deleteSnapshot(snapshotId: number): Promise<void> {
+    return request<void>(`/snapshots/${snapshotId}`, { method: "DELETE" });
+  },
+
+  async clearSnapshots(cameraId?: number | null): Promise<{ deleted: number }> {
+    const q = cameraId ? `?camera_id=${cameraId}` : "";
+    return request<{ deleted: number }>(`/snapshots${q}`, { method: "DELETE" });
   },
 };

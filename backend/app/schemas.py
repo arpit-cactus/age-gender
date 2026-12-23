@@ -101,6 +101,26 @@ class PaginatedEvents(BaseModel):
     limit: int
     total_pages: int
 
+class SnapshotOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    camera_id: int
+    camera_name: Optional[str] = None
+    track_id: int
+    age: Optional[int] = None
+    age_group: str
+    gender: str
+    confidence: Optional[float] = None
+    image_url: str
+    captured_at: datetime
+
+class PaginatedSnapshots(BaseModel):
+    items: List[SnapshotOut]
+    total: int
+    page: int
+    limit: int
+    total_pages: int
+
 # Stats schemas
 class SummaryOut(BaseModel):
     total_in: int
