@@ -637,25 +637,10 @@ class CameraWorker:
                             
                             mx, my = (lx1 + lx2) // 2, (ly1 + ly2) // 2
                             lname = lcfg.get("name", f"Line {idx+1}")
-                            ldir = lcfg.get("in_direction", "right")
-                            dir_label = f"{lname} ({ldir.upper()}=IN)"
                             cv2.putText(
-                                annotated, dir_label, (max(10, mx - 60), max(20, my - 8)),
+                                annotated, lname, (max(10, mx - 40), max(20, my - 8)),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA
                             )
-
-                            # Draw perpendicular IN direction arrow matching LineEditor
-                            ldx, ldy = lx2 - lx1, ly2 - ly1
-                            llen = float(np.hypot(ldx, ldy))
-                            if llen > 0:
-                                factor = 1.0 if ldir == "left" else -1.0
-                                anx = int(mx + (-ldy / llen) * 32 * factor)
-                                any_ = int(my + (ldx / llen) * 32 * factor)
-                                cv2.arrowedLine(annotated, (mx, my), (anx, any_), (0, 230, 140), 2, tipLength=0.35)
-                                cv2.putText(
-                                    annotated, "IN", (anx + 4, any_ + 4),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 230, 140), 1, cv2.LINE_AA
-                                )
 
                         # 3. Draw Tracked People with ByteTrack trails & gender-colored face annotations
                         for person in valid_people:
@@ -745,7 +730,7 @@ class CameraWorker:
                         dev_label = self.detector.device.upper()
                         hud_text = (
                             f"CAM {self.camera_id} | DEV: {dev_label} | FPS: {self._measured_fps:.1f} | "
-                            f"IN: {self._live_total_in} | OUT: {self._live_total_out} | TRACKS: {len(valid_people)}"
+                            f"TRACKS: {len(valid_people)}"
                         )
                         cv2.putText(
                             annotated, hud_text, (10, 21),

@@ -379,7 +379,7 @@ export function LiveMonitorModal({ camera, isOpen, onClose }: LiveMonitorModalPr
           <div className="flex items-center gap-4">
             <span className="flex items-center gap-1.5 text-slate-300">
               <Activity className="h-3.5 w-3.5 text-indigo-400" />
-              Real-time Vision: IN/OUT Counting • Age • Gender
+              Real-time Vision: Age • Gender
             </span>
             <span className="hidden sm:inline-flex items-center gap-1 text-slate-400">
               <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
@@ -399,9 +399,6 @@ export function LiveMonitorModal({ camera, isOpen, onClose }: LiveMonitorModalPr
             </span>
             <span className="flex items-center gap-1 text-[11px]">
               <span className="h-2 w-2 rounded-xs bg-amber-400 inline-block" /> ByteTrack Trail
-            </span>
-            <span>
-              Direction: <strong className="text-slate-200 font-semibold uppercase">{camera.in_direction}</strong> = IN
             </span>
           </div>
         </footer>
