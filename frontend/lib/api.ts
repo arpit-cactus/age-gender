@@ -147,18 +147,91 @@ export interface SystemSettings {
   person_conf_threshold: number;
   max_face_samples: number;
   face_model_name: string;
+  timezone?: string;
   has_cuda?: boolean;
   active_device?: string;
   cuda_device_name?: string | null;
 }
 
-export function getLocalTzOffset(): string {
-  const offsetMin = -new Date().getTimezoneOffset();
+export const DEFAULT_APP_TIMEZONE = "Asia/Dubai";
+
+export const TIMEZONE_OPTIONS = [
+  { value: "Asia/Dubai", label: "Dubai — UAE (GST, UTC+04:00)" },
+  { value: "Asia/Kolkata", label: "India (IST, UTC+05:30)" },
+  { value: "America/New_York", label: "USA — Eastern (New York)" },
+  { value: "America/Chicago", label: "USA — Central (Chicago)" },
+  { value: "America/Los_Angeles", label: "USA — Pacific (Los Angeles)" },
+  { value: "UTC", label: "UTC (Coordinated Universal Time, +00:00)" },
+];
+
+export function getAppTimezone(): string {
+  if (typeof window !== "undefined") {
+    const saved = localStorage.getItem("vc_timezone");
+    if (saved) return saved;
+  }
+  return DEFAULT_APP_TIMEZONE;
+}
+
+export function setAppTimezone(tz: string): void {
+  if (typeof window !== "undefined" && tz) {
+    localStorage.setItem("vc_timezone", tz);
+  }
+}
+
+export function getTzOffsetMinutes(tz: string = getAppTimezone(), date: Date = new Date()): number {
+  try {
+    const utcDate = new Date(date.toLocaleString("en-US", { timeZone: "UTC" }));
+    const tzDate = new Date(date.toLocaleString("en-US", { timeZone: tz }));
+    return Math.round((tzDate.getTime() - utcDate.getTime()) / 60000);
+  } catch {
+    return 240; // Default Dubai +04:00
+  }
+}
+
+export function getLocalTzOffset(tz: string = getAppTimezone()): string {
+  const offsetMin = getTzOffsetMinutes(tz);
   const sign = offsetMin >= 0 ? "+" : "-";
   const absMin = Math.abs(offsetMin);
   const hrs = String(Math.floor(absMin / 60)).padStart(2, "0");
   const mins = String(absMin % 60).padStart(2, "0");
   return `${sign}${hrs}:${mins}`;
+}
+
+export function getDayBoundsInTimezone(
+  daysAgo: number = 0,
+  tz: string = getAppTimezone()
+): { startIso: string; endIso: string } {
+  const now = new Date();
+  const offsetMs = getTzOffsetMinutes(tz, now) * 60000;
+  const tzNow = new Date(now.getTime() + offsetMs);
+  const y = tzNow.getUTCFullYear();
+  const m = tzNow.getUTCMonth();
+  const d = tzNow.getUTCDate() - daysAgo;
+  const startUtcMs = Date.UTC(y, m, d, 0, 0, 0) - offsetMs;
+  const endUtcMs = daysAgo === 0 ? now.getTime() : Date.UTC(y, m, d, 23, 59, 59) - offsetMs;
+  return {
+    startIso: new Date(startUtcMs).toISOString(),
+    endIso: new Date(endUtcMs).toISOString(),
+  };
+}
+
+export function parseUtcIso(isoStr: string): Date {
+  if (!isoStr) return new Date();
+  const hasZone = /([Zz]|[+-]\d{2}:?\d{2})$/.test(isoStr);
+  return new Date(hasZone ? isoStr : `${isoStr}Z`);
+}
+
+export function formatInAppTimezone(
+  isoStr: string,
+  options: Intl.DateTimeFormatOptions,
+  tz: string = getAppTimezone()
+): string {
+  const dt = parseUtcIso(isoStr);
+  try {
+    return dt.toLocaleString("en-US", { ...options, timeZone: tz });
+  } catch {
+    return dt.toLocaleString("en-US", options);
+  }
 }
 
 let inMemoryToken: string | null = null;
@@ -492,13 +565,17 @@ export const api = {
 
   // Dynamic Settings
   async getSettings(): Promise<SystemSettings> {
-    return request<SystemSettings>("/settings");
+    const res = await request<SystemSettings>("/settings");
+    if (res?.timezone) setAppTimezone(res.timezone);
+    return res;
   },
 
   async updateSettings(settings: Partial<SystemSettings>): Promise<SystemSettings> {
-    return request<SystemSettings>("/settings", {
+    const res = await request<SystemSettings>("/settings", {
       method: "PUT",
       body: JSON.stringify(settings),
     });
+    if (res?.timezone) setAppTimezone(res.timezone);
+    return res;
   },
 };

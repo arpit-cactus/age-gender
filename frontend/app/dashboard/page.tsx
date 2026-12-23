@@ -16,6 +16,9 @@ import {
   HeatmapCell,
   LineTrafficStat,
   CountingLine,
+  getDayBoundsInTimezone,
+  getAppTimezone,
+  DEFAULT_APP_TIMEZONE,
 } from "@/lib/api";
 import { Sidebar } from "@/components/Sidebar";
 import { Navbar, DateRangeType } from "@/components/Navbar";
@@ -66,6 +69,7 @@ export default function DashboardPage() {
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [monitorCamera, setMonitorCamera] = useState<Camera | null>(null);
   const [pollIntervalSec, setPollIntervalSec] = useState<number>(5);
+  const [appTimezone, setAppTimezoneState] = useState<string>(DEFAULT_APP_TIMEZONE);
 
   // Available lines for selected camera
   const availableLines = useMemo(() => {
@@ -105,16 +109,15 @@ export default function DashboardPage() {
     return [{ id: "line-1", name: "Main Line" }];
   }, [cameras, selectedCameraId]);
 
-  // Compute local timezone boundaries
+  // Compute boundaries in the configured system timezone (default: Asia/Dubai)
   const getTimeBounds = useCallback(() => {
     const now = new Date();
     if (dateRange === "today") {
-      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
-      return { from: start.toISOString(), to: now.toISOString() };
+      const { startIso, endIso } = getDayBoundsInTimezone(0, appTimezone);
+      return { from: startIso, to: endIso };
     } else if (dateRange === "yesterday") {
-      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 0, 0, 0);
-      const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 23, 59, 59);
-      return { from: start.toISOString(), to: end.toISOString() };
+      const { startIso, endIso } = getDayBoundsInTimezone(1, appTimezone);
+      return { from: startIso, to: endIso };
     } else if (dateRange === "last7days") {
       const start = new Date(now.getTime() - 7 * 24 * 3600 * 1000);
       return { from: start.toISOString(), to: now.toISOString() };
@@ -122,9 +125,10 @@ export default function DashboardPage() {
       return { from: customFrom, to: customTo };
     }
     return { from: null, to: null };
-  }, [dateRange, customFrom, customTo]);
+  }, [dateRange, customFrom, customTo, appTimezone]);
 
   useEffect(() => {
+    setAppTimezoneState(getAppTimezone());
     async function init() {
       try {
         const user = await api.getMe();
@@ -135,6 +139,9 @@ export default function DashboardPage() {
         api.getSettings().then((s) => {
           if (s && s.poll_interval_sec) {
             setPollIntervalSec(s.poll_interval_sec);
+          }
+          if (s && s.timezone) {
+            setAppTimezoneState(s.timezone);
           }
         }).catch(() => {});
       } catch (err) {

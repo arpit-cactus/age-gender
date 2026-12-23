@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { useRouter } from "next/navigation";
-import { api, User, Camera, CountEvent } from "@/lib/api";
+import { api, User, Camera, CountEvent, formatInAppTimezone } from "@/lib/api";
 import { Sidebar } from "@/components/Sidebar";
 import { MobileMenuButton } from "@/components/MobileMenuButton";
 import { CustomDateRangeModal } from "@/components/CustomDateRangeModal";
@@ -413,7 +413,7 @@ export default function EventsPage() {
                   <tbody className="divide-y divide-slate-100 text-xs text-slate-700">
                     {events.map((ev) => {
                       const isIN = ev.direction === "in";
-                      const dateStr = new Date(ev.event_time).toLocaleString("en-US", {
+                      const dateStr = formatInAppTimezone(ev.event_time, {
                         hour: "2-digit",
                         minute: "2-digit",
                         second: "2-digit",

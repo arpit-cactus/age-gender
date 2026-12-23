@@ -166,6 +166,7 @@ class SystemSettingsModel(BaseModel):
     person_conf_threshold: float = 0.35
     max_face_samples: int = 5
     face_model_name: str = "mivolo_v2"
+    timezone: str = "Asia/Dubai"
     has_cuda: bool = False
     active_device: str = "cpu"
     cuda_device_name: Optional[str] = None
@@ -178,3 +179,4 @@ class SystemSettingsUpdate(BaseModel):
     person_conf_threshold: Optional[float] = None
     max_face_samples: Optional[int] = None
     face_model_name: Optional[str] = None
+    timezone: Optional[str] = None

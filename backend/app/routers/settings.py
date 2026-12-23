@@ -18,6 +18,7 @@ DEFAULTS = {
     "person_conf_threshold": 0.35,
     "max_face_samples": 5,
     "face_model_name": "mivolo_v2",
+    "timezone": "Asia/Dubai",
 }
 
 @router.get("", response_model=SystemSettingsModel)

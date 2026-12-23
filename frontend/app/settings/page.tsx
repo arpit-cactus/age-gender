@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
-import { api, User, SystemSettings } from "@/lib/api";
+import { api, User, SystemSettings, TIMEZONE_OPTIONS, DEFAULT_APP_TIMEZONE } from "@/lib/api";
 import { Sidebar } from "@/components/Sidebar";
 import { MobileMenuButton } from "@/components/MobileMenuButton";
 import {
@@ -25,6 +25,7 @@ const DEFAULT_SETTINGS: SystemSettings = {
   person_conf_threshold: 0.35,
   max_face_samples: 5,
   face_model_name: "mivolo_v2",
+  timezone: DEFAULT_APP_TIMEZONE,
 };
 
 export default function SettingsPage() {
@@ -199,6 +200,28 @@ export default function SettingsPage() {
                   />
                   <p className="text-[11px] text-slate-400 mt-1.5 leading-normal">
                     Minimum seconds before the same track ID can trigger another crossing event.
+                  </p>
+                </div>
+
+                <div className="md:col-span-2">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    System Timezone (Dashboard, Charts & Event Timestamps)
+                  </label>
+                  <select
+                    value={settings.timezone || DEFAULT_APP_TIMEZONE}
+                    onChange={(e) =>
+                      setSettings({ ...settings, timezone: e.target.value })
+                    }
+                    className="w-full h-9 px-3 text-xs font-medium bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+                  >
+                    {TIMEZONE_OPTIONS.map((tz) => (
+                      <option key={tz.value} value={tz.value}>
+                        {tz.label}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-slate-400 mt-1.5 leading-normal">
+                    Sets the active timezone for Today/Yesterday boundaries, hourly traffic charts, heatmaps, and event logs (default: Dubai UTC+04:00).
                   </p>
                 </div>
               </div>
