@@ -74,9 +74,12 @@ class CameraManager:
             )
             worker.start()
             self._workers[camera_id] = worker
-            
-            cam.status = "running"
-            cam.last_error = None
+
+            db.rollback()
+            db.query(Camera).filter(Camera.id == camera_id).update(
+                {"status": "running", "last_error": None},
+                synchronize_session=False,
+            )
             db.commit()
             return True
 
@@ -86,11 +89,12 @@ class CameraManager:
             if worker:
                 worker.stop()
 
-            cam = db.query(Camera).filter(Camera.id == camera_id).first()
-            if cam:
-                cam.status = "stopped"
-                cam.last_error = None
-                db.commit()
+            db.rollback()
+            db.query(Camera).filter(Camera.id == camera_id).update(
+                {"status": "stopped", "last_error": None},
+                synchronize_session=False,
+            )
+            db.commit()
             return True
 
     def update_camera_config(self, camera_id: int, db: Session):
